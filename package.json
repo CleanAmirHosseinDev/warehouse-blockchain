@@ -1,0 +1,22 @@
+{
+  "name": "warehouse-blockchain",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Warehouse blockchain project — on-chain commitments for customer asset/balance data (testnet phase)",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "node:local": "hardhat node",
+    "deploy:local": "hardhat run scripts/deploy.js --network localhost",
+    "demo:local": "hardhat run scripts/submit-demo.js --network localhost"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "dotenv": "^16.6.1",
+    "hardhat": "^2.30.0"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "^5.6.1",
+    "ethers": "^6.17.0"
+  }
+}
