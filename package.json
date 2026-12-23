@@ -1,22 +1,30 @@
 {
   "name": "warehouse-blockchain",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Warehouse blockchain project — on-chain commitments for customer asset/balance data (testnet phase)",
+  "description": "Warehouse blockchain — daily Merkle root anchoring for customer asset and debt snapshots (local and testnet phase)",
   "scripts": {
     "compile": "hardhat compile",
     "test": "hardhat test",
-    "node:local": "hardhat node",
+    "coverage": "hardhat coverage",
+    "gas": "node scripts/gas-report.js",
+    "node:local": "anvil --port 8545",
     "deploy:local": "hardhat run scripts/deploy.js --network localhost",
-    "demo:local": "hardhat run scripts/submit-demo.js --network localhost"
+    "local:flow": "hardhat compile && node scripts/local-flow.js",
+    "bench": "node scripts/benchmark.js",
+    "snapshot:build": "node scripts/snapshot-cli.js build",
+    "snapshot:proof": "node scripts/snapshot-cli.js proof",
+    "snapshot:verify": "node scripts/snapshot-cli.js verify"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "@openzeppelin/merkle-tree": "1.0.8",
     "dotenv": "^16.6.1",
     "hardhat": "^2.30.0"
   },
   "dependencies": {
+    "@noble/hashes": "1.8.0",
     "@openzeppelin/contracts": "^5.6.1",
-    "ethers": "^6.17.0"
+    "ethers": "6.18.0"
   }
 }

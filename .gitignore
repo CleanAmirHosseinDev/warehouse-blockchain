@@ -5,3 +5,7 @@ cache/
 coverage/
 coverage.json
 typechain-types/
+out/
+broadcast/
+snapshots/
+.anvil/
