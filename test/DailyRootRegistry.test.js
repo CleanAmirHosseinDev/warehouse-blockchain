@@ -10,10 +10,10 @@ const anyHash = (s) => ethers.keccak256(ethers.toUtf8Bytes(s));
 
 describe("DailyRootRegistry", function () {
   async function fixture() {
-    const [deployer, admin, uploader, stranger, newAdmin] = await ethers.getSigners();
+    const [deployer, admin, uploader, stranger, newAdmin, uploader2] = await ethers.getSigners();
     const registry = await ethers.deployContract("DailyRootRegistry", [admin.address, uploader.address, DELAY]);
     await registry.waitForDeployment();
-    return { registry, deployer, admin, uploader, stranger, newAdmin };
+    return { registry, deployer, admin, uploader, stranger, newAdmin, uploader2 };
   }
 
   function publishArgs(overrides = {}) {
@@ -72,25 +72,27 @@ describe("DailyRootRegistry", function () {
   });
 
   describe("publishRoot", function () {
-    it("stores a root, emits RootPublished and exposes reads", async function () {
+    it("stores a root with publisher, emits RootPublished and exposes reads", async function () {
       const { registry, uploader } = await fixture();
       const a = publishArgs({ recordCount: 123 });
 
       await expect(publish(registry, uploader, a))
         .to.emit(registry, "RootPublished")
-        .withArgs(a.date, a.version, a.root, a.manifestHash, a.recordCount, (v) => v > 0n);
+        .withArgs(a.date, a.version, a.root, a.manifestHash, a.recordCount, (v) => v > 0n, uploader.address);
 
       const rec = await registry.getRoot(a.date, a.version);
       expect(rec.root).to.equal(a.root);
       expect(rec.manifestHash).to.equal(a.manifestHash);
       expect(rec.recordCount).to.equal(123n);
       expect(rec.publishedAt).to.be.greaterThan(0n);
+      expect(rec.publisher).to.equal(uploader.address);
 
       const latest = await registry.getLatestRoot(a.date);
       expect(latest.root).to.equal(a.root);
       expect(latest.manifestHash).to.equal(a.manifestHash);
       expect(latest.recordCount).to.equal(123n);
       expect(latest.publishedAt).to.equal(rec.publishedAt);
+      expect(latest.publisher).to.equal(uploader.address);
       expect(await registry.latestVersion(a.date)).to.equal(1n);
       expect(await registry.totalRoots()).to.equal(1n);
     });
@@ -226,11 +228,35 @@ describe("DailyRootRegistry", function () {
       expect(await registry.hasRole(UPLOADER_ROLE, uploader.address)).to.equal(true);
     });
 
+    it("supports two operational publishers and records each publisher", async function () {
+      const { registry, admin, uploader, uploader2 } = await fixture();
+      await registry.connect(admin).grantRole(UPLOADER_ROLE, uploader2.address);
+      expect(await registry.hasRole(UPLOADER_ROLE, uploader2.address)).to.equal(true);
+
+      await expect(publish(registry, uploader, { version: 1, root: anyHash("p1"), manifestHash: anyHash("pm1") }))
+        .to.emit(registry, "RootPublished")
+        .withArgs(DATE, 1, anyHash("p1"), anyHash("pm1"), 10, (v) => v > 0n, uploader.address);
+
+      await expect(publish(registry, uploader2, { version: 2, root: anyHash("p2"), manifestHash: anyHash("pm2") }))
+        .to.emit(registry, "RootPublished")
+        .withArgs(DATE, 2, anyHash("p2"), anyHash("pm2"), 10, (v) => v > 0n, uploader2.address);
+
+      expect((await registry.getRoot(DATE, 1)).publisher).to.equal(uploader.address);
+      expect((await registry.getRoot(DATE, 2)).publisher).to.equal(uploader2.address);
+    });
+
     it("does not let the uploader manage roles", async function () {
       const { registry, uploader, stranger } = await fixture();
       await expect(registry.connect(uploader).grantRole(UPLOADER_ROLE, stranger.address))
         .to.be.revertedWithCustomError(registry, "AccessControlUnauthorizedAccount")
         .withArgs(uploader.address, ADMIN_ROLE);
+    });
+
+    it("blocks the admin from granting UPLOADER_ROLE to itself", async function () {
+      const { registry, admin } = await fixture();
+      await expect(registry.connect(admin).grantRole(UPLOADER_ROLE, admin.address))
+        .to.be.revertedWithCustomError(registry, "AdminCannotBeUploader");
+      expect(await registry.hasRole(UPLOADER_ROLE, admin.address)).to.equal(false);
     });
 
     it("blocks direct grant, revoke and renounce of DEFAULT_ADMIN_ROLE", async function () {
@@ -284,6 +310,8 @@ describe("DailyRootRegistry", function () {
         .to.be.revertedWithCustomError(registry, "AccessControlUnauthorizedAccount")
         .withArgs(admin.address, ADMIN_ROLE);
       await registry.connect(newAdmin).grantRole(UPLOADER_ROLE, stranger.address);
+      await expect(registry.connect(newAdmin).grantRole(UPLOADER_ROLE, newAdmin.address))
+        .to.be.revertedWithCustomError(registry, "AdminCannotBeUploader");
       expect(await registry.hasRole(UPLOADER_ROLE, stranger.address)).to.equal(true);
     });
 
@@ -307,6 +335,24 @@ describe("DailyRootRegistry", function () {
       await registry.connect(admin).beginDefaultAdminTransfer(newAdmin.address);
       expect(await registry.owner()).to.equal(admin.address);
       expect(await registry.defaultAdminDelay()).to.equal(BigInt(DELAY));
+    });
+
+    it("refuses to make an uploader the admin while it holds UPLOADER_ROLE", async function () {
+      const { registry, admin, uploader } = await fixture();
+      await registry.connect(admin).beginDefaultAdminTransfer(uploader.address);
+      await advance(DELAY + 1);
+      await expect(registry.connect(uploader).acceptDefaultAdminTransfer()).to.be.revertedWithCustomError(
+        registry,
+        "AdminCannotBeUploader"
+      );
+      expect(await registry.defaultAdmin()).to.equal(admin.address);
+      expect(await registry.hasRole(UPLOADER_ROLE, uploader.address)).to.equal(true);
+      expect(await registry.hasRole(ADMIN_ROLE, uploader.address)).to.equal(false);
+
+      // After the uploader role is revoked, the transfer can be accepted.
+      await registry.connect(admin).revokeRole(UPLOADER_ROLE, uploader.address);
+      await registry.connect(uploader).acceptDefaultAdminTransfer();
+      expect(await registry.defaultAdmin()).to.equal(uploader.address);
     });
   });
 });

@@ -1,0 +1,133 @@
+{
+  "note": "Golden Phase 1 vectors. Canonical JSON is the project subset of RFC 8785: keys sorted by UTF-16 code units, no whitespace, safe integers only, standard JSON string escaping. manifestHash = keccak256(UTF-8(canonicalJson(manifest))). encryptedBackupHash = keccak256(ciphertext bytes).",
+  "leaf": {
+    "types": [
+      "bytes32",
+      "bytes32",
+      "string",
+      "string",
+      "string",
+      "uint256",
+      "string",
+      "uint256",
+      "uint32"
+    ],
+    "leafDomain": "0x1f20fc1dadd3332d517dbfe8bcc0e8566580f20b465d4bd00dc07d2dac8bbf59",
+    "values": [
+      "0x1f20fc1dadd3332d517dbfe8bcc0e8566580f20b465d4bd00dc07d2dac8bbf59",
+      "0x0713a9e28a2bf7567ffe390ec4312c53806a54ecf2843074559b239263e3044e",
+      "0000000001",
+      "SEC-A",
+      "WH-1",
+      "1500",
+      "GRAM",
+      "300000000",
+      "20261201"
+    ],
+    "valueTypes": [
+      "bytes32",
+      "bytes32",
+      "string",
+      "string",
+      "string",
+      "uint256",
+      "string",
+      "uint256",
+      "uint32"
+    ],
+    "uintValues": {
+      "assetQuantity": "1500",
+      "debtAmountRial": "300000000",
+      "businessDate": "20261201"
+    },
+    "leafHash": "0x215da31ca0cdeba56bcd79145ec1cb0e08a4c86e3b2145b4582a199e31286305"
+  },
+  "backup": {
+    "key": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "iv": "0x111111111111111111111111",
+    "snapshotInput": {
+      "businessDate": 20261201,
+      "version": 1,
+      "createdAt": "2026-12-01T21:00:00.000Z",
+      "records": [
+        {
+          "customerId": "0000000002",
+          "securitiesCode": "SEC-B",
+          "warehouseCode": "WH-2",
+          "assetQuantity": "12",
+          "assetUnit": "KILOGRAM",
+          "debtAmountRial": "0"
+        },
+        {
+          "customerId": "0000000001",
+          "securitiesCode": "SEC-A",
+          "warehouseCode": "WH-1",
+          "assetQuantity": "1500",
+          "assetUnit": "GRAM",
+          "debtAmountRial": "300000000"
+        },
+        {
+          "customerId": "0000000003",
+          "securitiesCode": "زعفران-درجه۱",
+          "warehouseCode": "WH-3",
+          "assetQuantity": "45",
+          "assetUnit": "PIECE",
+          "debtAmountRial": "12500000"
+        }
+      ],
+      "saltRule": "keccak256(utf8('vector-salt|' + customerId + '|' + securitiesCode + '|' + warehouseCode))"
+    },
+    "envelope": {
+      "envelopeVersion": 1,
+      "encryptionVersion": 1,
+      "algorithm": "aes-256-gcm",
+      "compression": "gzip",
+      "iv": "111111111111111111111111",
+      "tag": "da1d52e1d5c405cf376dbe3d89d261a9",
+      "ciphertext": "EdVGoaytp7+MlZdRmGgn4OV5vSQ2r7z5KeUH50fXvnzR3DDyJHp8NDanc0LXprvhAzkp6GSnHNhNt48yYVxM3rShONH1WR7RYjVXFtuGy8kr8nhftjfN9evZiby1+UY/YDOvkrB/Lmkg0WtnqqYpi7gQiBWaDGIFPwXkPY52BOqmbCRSp4i1KDB8c1MjOCK1O03A07q8fijPwvQ4iE06d4fQTlf/lOSHxnqJGuPbDK3Sqc2It8UkN67d0F/fDxZiVPqKhKIgeV6nPWLoy6Ss5P/2Ry/m/71CIDfEyPf5DZ81XJt0Sni1UwvENYCkL9GZKTY2deRuw7rf4CeMpyfjlHPkE5FcF3eqp5fDrM1mUBYZufSv8FsXtyt7mcAu3vxQhGPjMcY7JY5szZh9VD07+Jik7WEsz5QKb77r8R7W1/26cK9U63T8cd5h0QwH3W2K68NuCfwXuKAzGmez43j81fFqDMoouHRenRcU7LRo88Phpsw1T1rJeR5kzPivu8F4eAemyd532rIuls72VAYwlafq9mLOHNQuYp2UxY4KDRFc+JQktqd1kDCIN3Dpoi75zb+Tl8bbEovaBPEP/HCYydDf9kH0bbY7RQJVO2sx5pm6F5DnbS8DSHCL1ibyGOs3ieLhYB22+U/aHnaLqbLnm/bqHHbGl+GbDa4LV+vGj8b6lWga4jQY9RfJrrBFqX0mMJ+nzggg4K7GgRJ8lY+MlN5+Uns9wlUUOQyf2aWq+q+Ta9X0kFQnYxK8z8KKRZS6MLLgl4E0N8CUFE9ET4ubbhfaVLTxagp96Htq0u8d6whBzaS2bTZiZmSwUlLYIuGqH2bRvt8wc1Re1W68z/PJNTlQ6N7IoxEVfbE+qg=="
+    },
+    "envelopeCanonicalJson": "{\"algorithm\":\"aes-256-gcm\",\"ciphertext\":\"EdVGoaytp7+MlZdRmGgn4OV5vSQ2r7z5KeUH50fXvnzR3DDyJHp8NDanc0LXprvhAzkp6GSnHNhNt48yYVxM3rShONH1WR7RYjVXFtuGy8kr8nhftjfN9evZiby1+UY/YDOvkrB/Lmkg0WtnqqYpi7gQiBWaDGIFPwXkPY52BOqmbCRSp4i1KDB8c1MjOCK1O03A07q8fijPwvQ4iE06d4fQTlf/lOSHxnqJGuPbDK3Sqc2It8UkN67d0F/fDxZiVPqKhKIgeV6nPWLoy6Ss5P/2Ry/m/71CIDfEyPf5DZ81XJt0Sni1UwvENYCkL9GZKTY2deRuw7rf4CeMpyfjlHPkE5FcF3eqp5fDrM1mUBYZufSv8FsXtyt7mcAu3vxQhGPjMcY7JY5szZh9VD07+Jik7WEsz5QKb77r8R7W1/26cK9U63T8cd5h0QwH3W2K68NuCfwXuKAzGmez43j81fFqDMoouHRenRcU7LRo88Phpsw1T1rJeR5kzPivu8F4eAemyd532rIuls72VAYwlafq9mLOHNQuYp2UxY4KDRFc+JQktqd1kDCIN3Dpoi75zb+Tl8bbEovaBPEP/HCYydDf9kH0bbY7RQJVO2sx5pm6F5DnbS8DSHCL1ibyGOs3ieLhYB22+U/aHnaLqbLnm/bqHHbGl+GbDa4LV+vGj8b6lWga4jQY9RfJrrBFqX0mMJ+nzggg4K7GgRJ8lY+MlN5+Uns9wlUUOQyf2aWq+q+Ta9X0kFQnYxK8z8KKRZS6MLLgl4E0N8CUFE9ET4ubbhfaVLTxagp96Htq0u8d6whBzaS2bTZiZmSwUlLYIuGqH2bRvt8wc1Re1W68z/PJNTlQ6N7IoxEVfbE+qg==\",\"compression\":\"gzip\",\"encryptionVersion\":1,\"envelopeVersion\":1,\"iv\":\"111111111111111111111111\",\"tag\":\"da1d52e1d5c405cf376dbe3d89d261a9\"}",
+    "encryptedBackupHash": "0xc4b0d31cdcff649bdbfcf4b56f5d6edfffc5ca20a278dd9bc417eab6071f1e3c"
+  },
+  "manifest": {
+    "manifest": {
+      "schema": "warehouse-snapshot-manifest-v4",
+      "schemaVersion": "warehouse-snapshot-v4",
+      "snapshotId": "0x8bb8da505f4ed6789e1a2d48e3a497075433292adb86251d40edfc1cf7dfc916",
+      "businessDate": 20261201,
+      "version": 1,
+      "recordCount": 3,
+      "merkleRoot": "0x9910fcb9acb6a961288ca54960fe6a3836f38d1829b42364e9ca99cbe340e4d3",
+      "encryptedBackupHash": "0xc4b0d31cdcff649bdbfcf4b56f5d6edfffc5ca20a278dd9bc417eab6071f1e3c",
+      "encryptionVersion": 1,
+      "createdAt": "2026-12-01T21:00:00.000Z"
+    },
+    "canonicalJson": "{\"businessDate\":20261201,\"createdAt\":\"2026-12-01T21:00:00.000Z\",\"encryptedBackupHash\":\"0xc4b0d31cdcff649bdbfcf4b56f5d6edfffc5ca20a278dd9bc417eab6071f1e3c\",\"encryptionVersion\":1,\"merkleRoot\":\"0x9910fcb9acb6a961288ca54960fe6a3836f38d1829b42364e9ca99cbe340e4d3\",\"recordCount\":3,\"schema\":\"warehouse-snapshot-manifest-v4\",\"schemaVersion\":\"warehouse-snapshot-v4\",\"snapshotId\":\"0x8bb8da505f4ed6789e1a2d48e3a497075433292adb86251d40edfc1cf7dfc916\",\"version\":1}",
+    "manifestHash": "0x74d75cc796d016b006903b937bcdca7f2ce73e80a958acf62eae7731f8fe477f"
+  },
+  "proof": {
+    "bundle": {
+      "schema": "warehouse-proof-v3",
+      "snapshotId": "0x8bb8da505f4ed6789e1a2d48e3a497075433292adb86251d40edfc1cf7dfc916",
+      "businessDate": 20261201,
+      "version": 1,
+      "root": "0x9910fcb9acb6a961288ca54960fe6a3836f38d1829b42364e9ca99cbe340e4d3",
+      "recordCount": 3,
+      "leaf": {
+        "customerId": "0000000002",
+        "securitiesCode": "SEC-B",
+        "warehouseCode": "WH-2",
+        "assetQuantity": "12",
+        "assetUnit": "KILOGRAM",
+        "debtAmountRial": "0",
+        "businessDate": 20261201,
+        "salt": "0xe3f84d68e33442c13ceec6c5e54180dfca6b6ea92cf57093894c11c38c1cac93"
+      },
+      "leafHash": "0x1b50472f9352f9037c96e50b1e116ab7881c069e0f0e4c002079091bf3bea621",
+      "proof": [
+        "0x215da31ca0cdeba56bcd79145ec1cb0e08a4c86e3b2145b4582a199e31286305",
+        "0x2dfc5e6fbe13578e2240ecb10a772382b578ce3d4a1cdc06f1490e3006df621e"
+      ]
+    }
+  }
+}

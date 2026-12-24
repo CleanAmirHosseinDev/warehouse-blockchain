@@ -10,8 +10,11 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
  *         warehouse asset and debt snapshots.
  *
  * ON-CHAIN DATA (public): businessDate, version, root, manifestHash,
- * recordCount, publishedAt, totalRoots, and events. No customer data,
- * no salts, no leaf hashes.
+ * recordCount, publishedAt, publisher, totalRoots, and events. No customer
+ * data, no salts, no leaf hashes, no backup contents.
+ *
+ * SNAPSHOT ID: a snapshot is identified by (businessDate, version). The
+ * off-chain snapshotId is keccak256(abi.encode(businessDate, version)).
  *
  * VERSIONING: version starts at 1 for each business date. Every publish
  * must use latestVersion[date] + 1. Old versions are never overwritten or
@@ -20,13 +23,15 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
  * ACCESS CONTROL: OpenZeppelin AccessControlDefaultAdminRules.
  * - DEFAULT_ADMIN_ROLE is held by `admin` only. It manages UPLOADER_ROLE and
  *   transfers admin in two steps with a delay. It cannot publish roots.
- * - UPLOADER_ROLE is held by `uploader` only. It can publish roots. It
- *   cannot manage roles.
+ * - UPLOADER_ROLE is held by the operational publishers. It can publish
+ *   roots. It cannot manage roles. Multiple publishers are supported.
+ * - The admin cannot hold UPLOADER_ROLE and no UPLOADER may become admin
+ *   without losing the publisher role first (role separation is enforced
+ *   in _grantRole for every grant path, including admin transfer).
  * - The deployer receives no role unless it is set as admin or uploader.
  *
  * VERIFICATION: anyone can read a root and verify a Merkle proof off-chain.
- * verifyProof() is a view function for eth_call use. It accepts a leaf hash
- * and a proof; it reveals nothing about the leaf preimage. Do not send real
+ * verifyProof() is a view function for eth_call use. Do not send real
  * proofs or leaf hashes in on-chain transactions: calldata is public.
  */
 contract DailyRootRegistry is AccessControlDefaultAdminRules {
@@ -37,6 +42,7 @@ contract DailyRootRegistry is AccessControlDefaultAdminRules {
         bytes32 manifestHash;
         uint64 recordCount;
         uint64 publishedAt;
+        address publisher;
     }
 
     /// @notice Highest published version for each business date (0 = none).
@@ -54,11 +60,13 @@ contract DailyRootRegistry is AccessControlDefaultAdminRules {
         bytes32 root,
         bytes32 manifestHash,
         uint64 recordCount,
-        uint64 publishedAt
+        uint64 publishedAt,
+        address indexed publisher
     );
 
     error ZeroUploader();
     error AdminEqualsUploader();
+    error AdminCannotBeUploader();
     error InvalidBusinessDate(uint32 businessDate);
     error InvalidVersion(uint32 expected, uint32 got);
     error ZeroRoot();
@@ -98,14 +106,15 @@ contract DailyRootRegistry is AccessControlDefaultAdminRules {
             root: root,
             manifestHash: manifestHash,
             recordCount: recordCount,
-            publishedAt: publishedAt
+            publishedAt: publishedAt,
+            publisher: msg.sender
         });
         latestVersion[businessDate] = version;
         unchecked {
             ++totalRoots;
         }
 
-        emit RootPublished(businessDate, version, root, manifestHash, recordCount, publishedAt);
+        emit RootPublished(businessDate, version, root, manifestHash, recordCount, publishedAt, msg.sender);
     }
 
     /// @notice Returns the root record for a business date and version.
@@ -136,6 +145,18 @@ contract DailyRootRegistry is AccessControlDefaultAdminRules {
         bytes32 root = _roots[businessDate][version].root;
         if (root == bytes32(0)) revert RootNotFound(businessDate, version);
         return MerkleProof.verifyCalldata(proof, root, leaf);
+    }
+
+    /**
+     * @dev Enforces separation of duties on every grant path: an admin can
+     * never hold UPLOADER_ROLE (including via grantRole to itself) and an
+     * uploader can never receive DEFAULT_ADMIN_ROLE (including via an
+     * accepted admin transfer).
+     */
+    function _grantRole(bytes32 role, address account) internal override returns (bool) {
+        if (role == UPLOADER_ROLE && hasRole(DEFAULT_ADMIN_ROLE, account)) revert AdminCannotBeUploader();
+        if (role == DEFAULT_ADMIN_ROLE && hasRole(UPLOADER_ROLE, account)) revert AdminCannotBeUploader();
+        return super._grantRole(role, account);
     }
 
     /**

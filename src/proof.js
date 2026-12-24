@@ -11,20 +11,24 @@ const {
 } = require("./normalize");
 const { computeLeafHash, getProof, verifyProof } = require("./merkle");
 const { manifestHash } = require("./manifest");
-const { PROOF_SCHEMA, rebuildFromManifest } = require("./snapshot");
+const { PROOF_SCHEMA, rebuildFromData, assertManifest } = require("./snapshot");
 
 /**
  * Proof creation and verification.
  *
  * A proof bundle carries exactly ONE leaf (record + its salt), the leaf hash,
- * the Merkle proof (sibling hashes), root, businessDate, version and count.
- * It never carries the manifest or other leaves.
+ * the Merkle proof (sibling hashes), root, businessDate, version, snapshotId
+ * and count. It never carries the full backup, the manifest records or other
+ * leaves.
+ *
+ * Input to createProof is the decrypted snapshot data (records + salts).
+ * verifyBundle accepts the public manifest (metadata only) for binding checks.
  */
 
-function createProof(manifest, args) {
+function createProof(data, args) {
   if (args === null || typeof args !== "object") throw new Error("createProof needs customerId, securitiesCode and warehouseCode");
   const { customerId: rawCustomerId, securitiesCode, warehouseCode } = args;
-  const { tree, normalized, leafHashes } = rebuildFromManifest(manifest);
+  const { tree, normalized, leafHashes } = rebuildFromData(data);
   const customerId = normalizeCustomerId(rawCustomerId);
   const secCode = normalizeCode(securitiesCode, "securitiesCode");
   const whCode = normalizeCode(warehouseCode, "warehouseCode");
@@ -32,7 +36,7 @@ function createProof(manifest, args) {
     customerId,
     securitiesCode: secCode,
     warehouseCode: whCode,
-    businessDate: manifest.businessDate
+    businessDate: data.businessDate
   });
 
   let index = -1;
@@ -50,10 +54,11 @@ function createProof(manifest, args) {
 
   return {
     schema: PROOF_SCHEMA,
-    businessDate: manifest.businessDate,
-    version: manifest.version,
-    root: manifest.root,
-    recordCount: manifest.recordCount,
+    snapshotId: data.snapshotId,
+    businessDate: data.businessDate,
+    version: data.version,
+    root: data.merkleRoot,
+    recordCount: data.recordCount,
     leaf: {
       customerId: rec.customerId,
       securitiesCode: rec.securitiesCode,
@@ -76,8 +81,8 @@ function isHex32(value) {
 /**
  * Verifies a proof bundle locally.
  * Options:
- *   expectedRoot        - root to compare with (e.g. read from chain or manifest)
- *   manifest            - plaintext manifest to cross-check root/version/date
+ *   expectedRoot         - root to compare with (e.g. read from chain or manifest)
+ *   manifest             - public manifest to cross-check root/date/version/count/snapshotId
  *   expectedManifestHash - on-chain manifestHash; requires manifest
  * Returns { valid, ... , checks } without throwing for a valid-shaped bundle
  * whose proof or bindings fail.
@@ -137,16 +142,14 @@ function verifyBundle(bundle, options = {}) {
   }
 
   if (options.manifest !== undefined) {
-    const rebuilt = rebuildFromManifest(options.manifest);
+    assertManifest(options.manifest);
+    const m = options.manifest;
     checks.manifestMatches =
-      rebuilt.tree.root === bundle.root &&
-      options.manifest.businessDate === bundle.businessDate &&
-      options.manifest.version === bundle.version &&
-      options.manifest.recordCount === bundle.recordCount;
-    const inManifest = rebuilt.normalized.some(
-      (r) => leafKey(r) === leafKey(rec) && r.salt === rawLeaf.salt
-    );
-    checks.manifestMatches = checks.manifestMatches && inManifest;
+      m.merkleRoot.toLowerCase() === bundle.root.toLowerCase() &&
+      m.businessDate === bundle.businessDate &&
+      m.version === bundle.version &&
+      m.recordCount === bundle.recordCount &&
+      (bundle.snapshotId === undefined || m.snapshotId.toLowerCase() === String(bundle.snapshotId).toLowerCase());
   }
 
   if (options.expectedManifestHash !== undefined) {
@@ -154,19 +157,15 @@ function verifyBundle(bundle, options = {}) {
       throw new Error("expectedManifestHash requires the plaintext manifest");
     }
     if (!isHex32(options.expectedManifestHash)) throw new Error("expectedManifestHash must be a 32-byte hex string");
-    checks.manifestHashMatches =
-      manifestHash(options.manifest).toLowerCase() === options.expectedManifestHash.toLowerCase();
+    checks.manifestHashMatches = manifestHash(options.manifest).toLowerCase() === options.expectedManifestHash.toLowerCase();
   }
 
   const valid =
-    checks.leafHashMatches &&
-    checks.proofValid &&
-    checks.expectedRootMatches &&
-    checks.manifestMatches &&
-    checks.manifestHashMatches;
+    checks.leafHashMatches && checks.proofValid && checks.expectedRootMatches && checks.manifestMatches && checks.manifestHashMatches;
 
   return {
     valid,
+    snapshotId: bundle.snapshotId,
     businessDate: bundle.businessDate,
     version: bundle.version,
     root: bundle.root,
@@ -177,9 +176,8 @@ function verifyBundle(bundle, options = {}) {
 }
 
 /**
- * Verifies a bundle against the on-chain root using read-only calls.
- * getRoot is an eth_call. verifyProof is also a view call (eth_call), never a
- * transaction, so no proof data is published on-chain.
+ * Verifies a bundle against the on-chain record using read-only calls.
+ * getRoot and verifyProof are view calls (eth_call), never transactions.
  */
 async function verifyOnChain(bundle, registryContract, options = {}) {
   const local = verifyBundle(bundle, options);
@@ -187,6 +185,7 @@ async function verifyOnChain(bundle, registryContract, options = {}) {
   const onChainRoot = onChain.root ?? onChain[0];
   const onChainManifestHash = onChain.manifestHash ?? onChain[1];
   const onChainRecordCount = onChain.recordCount ?? onChain[2];
+  const onChainPublisher = onChain.publisher ?? onChain[4];
   const proofValidOnChain = await registryContract.verifyProof(
     bundle.businessDate,
     bundle.version,
@@ -195,6 +194,7 @@ async function verifyOnChain(bundle, registryContract, options = {}) {
   );
 
   const rootMatchesOnChain = onChainRoot.toLowerCase() === bundle.root.toLowerCase();
+  const recordCountMatchesOnChain = onChainRecordCount.toString() === String(bundle.recordCount);
   const localWithChainRoot = verifyBundle(bundle, { ...options, expectedRoot: onChainRoot });
   let manifestHashMatches = local.checks.manifestHashMatches;
   if (options.manifest !== undefined) {
@@ -207,17 +207,21 @@ async function verifyOnChain(bundle, registryContract, options = {}) {
       local.valid &&
       local.checks.proofValid &&
       rootMatchesOnChain &&
+      recordCountMatchesOnChain &&
       localWithChainRoot.valid &&
       proofValidOnChain === true &&
       manifestHashMatches,
+    snapshotId: bundle.snapshotId,
     businessDate: bundle.businessDate,
     version: bundle.version,
     root: bundle.root,
     onChainRoot,
     onChainManifestHash,
     onChainRecordCount: onChainRecordCount.toString(),
+    onChainPublisher: onChainPublisher ? String(onChainPublisher) : undefined,
     proofValidOnChain,
     rootMatchesOnChain,
+    recordCountMatchesOnChain,
     manifestHashMatches,
     checks: localWithChainRoot.checks
   };

@@ -9,3 +9,5 @@ out/
 broadcast/
 snapshots/
 .anvil/
+dotnet/**/bin/
+dotnet/**/obj/

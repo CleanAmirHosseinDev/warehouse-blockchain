@@ -1,115 +1,124 @@
-# Warehouse Blockchain — Daily Merkle Root Registry
+# Warehouse Blockchain — Phase 1 Release Candidate
 
-Tamper-evident anchoring for daily customer asset and debt snapshots of a commodity warehouse (Iranian commodity exchange ecosystem).
+Tamper-evident anchoring for daily customer asset and debt snapshots of a commodity warehouse (Iranian commodity exchange ecosystem), with an encrypted backup and full recovery workflow.
 
 - **Source of truth:** Microsoft SQL Server + .NET backend (off-chain, future integration).
-- **Chain layer:** independent, tamper-evident proof that a historical snapshot existed and did not change.
-- **Current phase:** local (Anvil, Hardhat) complete; testnet configuration prepared, **not deployed**.
+- **Chain layer:** independent, publicly verifiable proof that a historical snapshot existed and did not change.
+- **Phase 1 status:** local (Hardhat / Anvil) complete and tested; Arbitrum Sepolia configuration ready; **nothing deployed**, no public transaction sent.
 - **No production data on-chain.** Synthetic data only. This project is **not audited** and not production-secure.
 
 ## Limits (read first)
 
-- **Hashes cannot recover deleted data.** Recovery needs independent, encrypted, off-site backups of records, salts and manifests. Lost salts mean records can no longer be verified.
-- **Anchoring does not prove the data was correct when committed.** It proves a snapshot existed at a point in time and has not changed since. Garbage in, garbage anchored.
-- **No zero-knowledge claim.** A proof reveals the record it proves. It does not hide the value from the verifier.
+- **A Merkle root is not a backup.** Hashes cannot recover deleted data. Recovery needs the encrypted backup packages, the manifest and the encryption key. Lost salts or lost keys make records unverifiable/unrecoverable.
+- **Anchoring does not prove the data was correct when committed.** It proves a snapshot existed at a point in time and has not changed since.
+- **A proof reveals the record it proves.** There is no zero-knowledge claim.
+- **No public deployment was performed.** Deployment commands below are prepared and were rehearsed on a local Anvil chain only.
 
 ## 1. Implemented vs future
 
 | Part | Status |
 |---|---|
-| `DailyRootRegistry` contract, roles, versioning, tests | Implemented, local only |
-| Leaf normalization (explicit integer units), Jalali/Gregorian conversion | Implemented |
-| StandardMerkleTree `standard-v1` compatible tree, snapshots, proofs | Implemented |
-| Encrypted manifest (AES-256-GCM), CLI (build/proof/verify) | Implemented |
-| Anvil one-command flow, 1,000,000-record benchmark | Implemented |
-| Gas report, coverage, Slither, dependency audit | Implemented (results in §9) |
-| Testnet deployment (Sepolia / Arbitrum Sepolia / Base Sepolia / Optimism Sepolia) | Config only, **not deployed** |
-| SQL Server + .NET daily service | **Design only** (§11) |
-| L2 mainnet deployment | **Design only** (§10, §12) |
-| Layer 2 / mainnet / monitoring infrastructure | **Future** |
+| `DailyRootRegistry` (non-upgradeable), roles, versioning, tests | Implemented, local only |
+| Leaf normalization V3 (explicit integer units), Jalali/Gregorian conversion | Implemented |
+| StandardMerkleTree `standard-v1` compatible tree, proofs | Implemented |
+| Snapshot data + public manifest (`snapshotId`, `encryptedBackupHash`) | Implemented |
+| Encrypted backup package: gzip -> AES-256-GCM, nonce, tag, hash binding | Implemented |
+| Multiple independent storage destinations + immutable copy adapter | Implemented (local directory adapter) |
+| Publish workflow: backup-first, verify readback, idempotent resume, retry | Implemented and tested |
+| Recovery workflow: hash check, decrypt, rebuild tree, chain compare | Implemented and tested |
+| Restore step | Interface + in-memory target (tests/local). SQL Server adapter is external |
+| Cross-language canonicalization | Node.js + dependency-free .NET verifier, shared golden vectors |
+| Arbitrum Sepolia deployment scripts | Prepared, chain-ID validated, **not executed publicly** |
+| KMS/HSM, object storage/WORM/offline adapters, SQL Server + .NET service | **Not implemented** (interfaces documented) |
+| Customer wallets, ZK, tokenization, mainnet | Out of scope for Phase 1 |
 
 ## 2. Architecture
 
 ```
-warehouse-blockchain/
-├── contracts/
-│   ├── DailyRootRegistry.sol      # the only production contract
-│   └── test/LeafHasher.sol        # TEST/REFERENCE ONLY, never deployed
-├── src/
-│   ├── normalize.js               # leaf schema V3, units, validation, NFC
-│   ├── jalali.js                  # Jalali <-> Gregorian (display/input only)
-│   ├── merkle.js                  # StandardMerkleTree standard-v1 compatible
-│   ├── manifest.js                # canonical JSON hash + AES-256-GCM envelope
-│   ├── snapshot.js                # snapshot builder, duplicate-key rejection
-│   ├── proof.js                   # createProof, verifyBundle, verifyOnChain
-│   └── index.js
-├── scripts/
-│   ├── deploy.js                  # deploy with separate admin/uploader env
-│   ├── local-flow.js              # one-command Anvil end-to-end flow
-│   ├── snapshot-cli.js            # build / proof / verify / hash-manifest
-│   ├── benchmark.js               # 1,000,000 synthetic leaves (time + memory)
-│   └── gas-report.js              # REPORT_GAS=1 hardhat test
-├── test/                          # 71 tests (JS units, contract, interop)
-├── hardhat.config.js              # solc 0.8.26, testnet configs, gas reporter
-├── .env.example
-├── README.md                      # English
-└── README.fa.md                   # Persian
+SQL Server (future)
+  -> Daily Snapshot Service (future)
+  -> Snapshot Builder (src/snapshot.js): normalize, reject duplicate keys,
+     fresh random 32-byte salt per leaf, sort by leaf key        [snapshot data]
+        |                                    |
+        v                                    v
+  Compress (gzip) + AES-256-GCM        Merkle Tree (standard-v1)
+  (src/backup.js)                       -> merkleRoot + proofs
+        |                                    |
+        v                                    v
+  Encrypted backup package             Public manifest (no customer data):
+  + encryptedBackupHash                snapshotId, businessDate, version,
+        |                              recordCount, merkleRoot,
+        v                              encryptedBackupHash, schemaVersion,
+  Storage dest #1, #2, immutable       encryptionVersion, createdAt
+  (src/storage.js)                           |
+        |                                    v
+        |                              manifestHash = keccak256(canonical JSON)
+        |                                    |
+        +-----------> Publish workflow (src/publisher.js) <----+
+                          1. backups stored + readback verified
+                          2. publishRoot(date, version, root,
+                                         manifestHash, recordCount)
+                          3. Arbitrum Sepolia -> Arbiscan event RootPublished
 ```
 
-Data flow:
+The blockchain stores only the root, manifest hash, count, timestamp, publisher and version metadata. Customer records, salts and encryption keys stay off-chain.
 
 ```
-SQL Server daily result (future)
-  -> .NET snapshot builder: normalize, reject duplicate leaf keys, fresh salt per leaf
-  -> StandardMerkleTree standard-v1 -> root, recordCount
-  -> encrypted manifest (records + salts) + manifestHash = keccak256(canonical JSON)
-  -> uploader wallet: publishRoot(businessDate, version, root, manifestHash, recordCount)
-  -> chain stores root record forever (all versions)
-  -> proof bundle for one customer (one leaf + salt + sibling hashes)
-  -> customer / regulator / exchange verifies against on-chain root
+src/
+  normalize.js   leaf schema V3, closed unit list, integer validation, NFC
+  jalali.js      Jalali <-> Gregorian (display/input only)
+  merkle.js      StandardMerkleTree standard-v1 compatible tree
+  manifest.js    canonical JSON (RFC 8785 subset) + keccak256 manifest hash
+  snapshot.js    snapshot builder, snapshotId, data/manifest shapes, rebuild
+  backup.js      gzip + AES-256-GCM backup envelope, encryptedBackupHash
+  storage.js     destination interface, DirectoryDestination, store+verify
+  proof.js       createProof, verifyBundle, verifyOnChain (eth_call only)
+  recovery.js    recoverSnapshot (separate checks), restoreSnapshot
+  publisher.js   backup-first publish, idempotent resume, safe retry
+scripts/
+  deploy.js              Arbitrum Sepolia deploy + post-deploy role checks
+  grant-uploader.js      admin grants UPLOADER_ROLE to second publisher
+  validate-deployment.js read-only deployment validation
+  local-flow.js          one-command Anvil end-to-end flow
+  snapshot-cli.js        build | publish | proof | verify | recover | hash-manifest
+  benchmark.js           tree + backup/recovery benchmark
+  generate-vectors.js    regenerates vectors/golden-vectors.json
+dotnet/CanonicalVectors/ dependency-free .NET verifier for golden vectors
+vectors/golden-vectors.json shared golden test vectors
+contracts/
+  DailyRootRegistry.sol  the only production contract (non-upgradeable)
+  test/LeafHasher.sol    TEST/REFERENCE ONLY, never deployed
 ```
 
-Stack: Solidity 0.8.26 (viaIR, optimizer 200, cancun), OpenZeppelin Contracts 5.6.1, Hardhat 2.30, ethers 6.18, `@noble/hashes` 1.8 (keccak), `@openzeppelin/merkle-tree` 1.0.8 (dev dependency only, compatibility tests), Anvil/Foundry 1.3.2, Node 22, Slither 0.11.3.
+Stack: Solidity 0.8.26 (viaIR, optimizer 200, cancun), OpenZeppelin Contracts 5.6.1, Hardhat 2.30, ethers 6.18, `@noble/hashes` 1.8 (keccak), `@openzeppelin/merkle-tree` 1.0.8 (dev only, compatibility tests), Anvil 1.3.2, Node 22, .NET 10 preview (verifier only), Slither 0.11.3.
 
 ## 3. Contract: `DailyRootRegistry`
 
-One contract. No upgradeability, no pause, no loops, no external calls.
+One production contract. No upgradeability, no pause, no loops, no external calls.
 
 | Item | Definition |
 |---|---|
-| Stored per root | `root`, `manifestHash`, `recordCount`, `publishedAt` |
-| Key | `businessDate` (uint32 `YYYYMMDD`, Gregorian UTC) + `version` (uint32, starts at 1) |
+| Snapshot identifier | `(businessDate uint32 YYYYMMDD, version uint32)`; off-chain `snapshotId = keccak256(abi.encode(businessDate, version))` |
+| Stored per snapshot | `root`, `manifestHash`, `recordCount`, `publishedAt`, `publisher` |
 | Write | `publishRoot(businessDate, version, root, manifestHash, recordCount)` — `UPLOADER_ROLE` only |
-| Version rule | `version == latestVersion[date] + 1` (no gaps, replays, duplicates, downgrades) |
-| Validation | real Gregorian date 1970-01-01..2099-12-31 (leap-aware); root/manifestHash non-zero; recordCount > 0 |
-| State reads | `getRoot(date, version)`, `getLatestRoot(date)`, `latestVersion(date)`, `totalRoots()` |
-| Public proof check | `verifyProof(date, version, leaf, proof)` view (`MerkleProof.verifyCalldata`) |
-| Events | `RootPublished(businessDate indexed, version indexed, root, manifestHash, recordCount, publishedAt)` |
-| Errors | `ZeroUploader`, `AdminEqualsUploader`, `InvalidBusinessDate`, `InvalidVersion(expected, got)`, `ZeroRoot`, `ZeroManifestHash`, `InvalidRecordCount`, `RootNotFound(date, version)`, OZ access errors |
+| Version rule | `version == latestVersion[date] + 1` (no duplicates, gaps, replays, downgrades); all versions stay readable forever |
+| Validation | real Gregorian date 1970-01-01..2099-12-31 (leap-aware); non-zero root/manifestHash; recordCount > 0 |
+| Reads | `getRoot(date, version)`, `getLatestRoot(date)`, `latestVersion(date)`, `totalRoots()` |
+| Public proof check | `verifyProof(date, version, leaf, proof)` view (`MerkleProof.verifyCalldata`) — use `eth_call` only |
+| Event | `RootPublished(businessDate indexed, version indexed, root, manifestHash, recordCount, publishedAt, publisher indexed)` |
+| Errors | `ZeroUploader`, `AdminEqualsUploader`, `AdminCannotBeUploader`, `InvalidBusinessDate`, `InvalidVersion(expected, got)`, `ZeroRoot`, `ZeroManifestHash`, `InvalidRecordCount`, `RootNotFound(date, version)`, OZ access errors |
 
-**Access control** — OpenZeppelin `AccessControlDefaultAdminRules`:
+### Access control
 
-- Constructor `(address admin, address uploader, uint48 initialAdminDelay)`. Rejects zero uploader and `admin == uploader`. Base class rejects zero admin.
-- `admin` holds `DEFAULT_ADMIN_ROLE` only; it grants/revokes `UPLOADER_ROLE` and starts admin transfer. It cannot publish.
-- `uploader` holds `UPLOADER_ROLE` only; it publishes. It cannot manage roles.
-- Deployer gets no role unless it is set as admin or uploader.
-- Admin transfer is two steps with a delay: `beginDefaultAdminTransfer(newAdmin)` -> wait `defaultAdminDelay` -> `acceptDefaultAdminTransfer()` by the new admin. `cancelDefaultAdminTransfer()` cancels a pending transfer.
-- Production recommendation: admin = multisig, uploader = service key in HSM/KMS. Not implemented on-chain; operational decision.
+OpenZeppelin `AccessControlDefaultAdminRules`, constructor `(address admin, address uploader, uint48 initialAdminDelay)`.
 
-**Old contract removed:** `CustomerAssetRegistry` (per-customer latest snapshot) is replaced. Git history keeps it at `f0b96dd`.
-
-| Capability | Old `CustomerAssetRegistry` | New `DailyRootRegistry` |
-|---|---|---|
-| Unit | one snapshot per customer tx, batch ≤ 100 | one root per business date + version |
-| State | latest per pseudonym (overwritten) | all versions per date kept forever |
-| Scale | 100,000/day = 1,000 batch txs | 100,000/day = 1 tx |
-| Public reads | `getLatestSnapshot(pseudonym)` | `getRoot`, `getLatestRoot`, `latestVersion`, `totalRoots` |
-| Proof check | none | `verifyProof` view |
-| Roles | deployer gets admin + uploader; one-step admin | roles set separately; two-step delayed admin |
-| Privacy | pseudonym per customer on-chain (linkable if salt reused) | no pseudonym, no customer data; fresh salt per leaf |
-| Events | `SnapshotSubmitted` | `RootPublished` |
-
-Removed: per-customer snapshot lookup/commitment, `submitSnapshot`, `submitSnapshotBatch`, pseudonym/identity-salt model, old `src/commitment.js` and tests. Breaking changes: new event schema, new leaf format, per-date root versions, verification needs record + salt + proof. No migration of old state; testnet only, no production data.
+- `admin` holds `DEFAULT_ADMIN_ROLE` only: manages `UPLOADER_ROLE`, starts/cancels/accepts delayed admin transfer. It **cannot publish**.
+- `UPLOADER_ROLE` is held by the operational publishers (one or more). They publish and cannot manage roles.
+- **Separation is enforced in `_grantRole`.** The admin cannot grant `UPLOADER_ROLE` to itself (`AdminCannotBeUploader`), and an account that holds `UPLOADER_ROLE` cannot receive `DEFAULT_ADMIN_ROLE` (including via `acceptDefaultAdminTransfer`) until the publisher role is revoked first.
+- The deployer receives no role unless it is set as admin or uploader.
+- Admin transfer is two-step with delay: `beginDefaultAdminTransfer` -> wait `defaultAdminDelay` -> `acceptDefaultAdminTransfer` by the new admin; `cancelDefaultAdminTransfer` cancels.
+- Both operational operators are supported: admin grants `UPLOADER_ROLE` to the second publisher (`scripts/grant-uploader.js`). Tests cover two publishers publishing and the recorded `publisher` field.
+- Trust model: Phase 1 has two trusted operators and one admin account. There is no multisig in the code. Production setup: admin = multisig or hardware wallet, publisher keys in KMS/HSM or dedicated signing hosts, two-step delayed admin transfer.
 
 ## 4. Leaf format, units and normalization
 
@@ -118,188 +127,231 @@ Leaf schema V3 (`LEAF_DOMAIN = keccak256("WAREHOUSE_ASSET_LEAF_V3")`):
 | # | Field | Type | Rule |
 |---|---|---|---|
 | 1 | `leafDomain` | `bytes32` | `keccak256("WAREHOUSE_ASSET_LEAF_V3")` |
-| 2 | `salt` | `bytes32` | fresh random 32 bytes per leaf |
-| 3 | `customerId` | `string` | exactly 10 ASCII digits (national ID, off-chain only) |
-| 4 | `securitiesCode` | `string` | NFC, trimmed, 1..64 chars, no control/format chars, no inner whitespace |
-| 5 | `warehouseCode` | `string` | same rules as `securitiesCode` |
-| 6 | `assetQuantity` | `uint256` | integer count in the smallest unit for the security |
+| 2 | `salt` | `bytes32` | fresh random 32 bytes per leaf per snapshot |
+| 3 | `customerId` | `string` | exactly 10 ASCII digits |
+| 4 | `securitiesCode` | `string` | trimmed, NFC, 1..64 chars, no whitespace/control/format chars |
+| 5 | `warehouseCode` | `string` | same rules |
+| 6 | `assetQuantity` | `uint256` | non-negative integer decimal string, smallest unit of `assetUnit` |
 | 7 | `assetUnit` | `string` | closed list: `GRAM, KILOGRAM, TONNE, OUNCE, CARAT, PIECE, BALE, LITRE, SHEET, BAR, COIN` |
-| 8 | `debtAmountRial` | `uint256` | integer Iranian Rial (IRR), no decimals |
-| 9 | `businessDate` | `uint32` | `YYYYMMDD` Gregorian UTC, equals root date |
+| 8 | `debtAmountRial` | `uint256` | non-negative integer decimal string, Iranian Rial, no scaling |
+| 9 | `businessDate` | `uint32` | Gregorian `YYYYMMDD` (UTC) |
 
-- **Units are explicit.** Asset is physical quantity (integer + closed unit code). Debt is integer Rial. **No `1e6` scaling, no false precision, no floating point.** Inputs are integer decimal strings only (`"1500"`); numbers, decimals, signs, exponents, spaces and values above `2^256-1` are rejected. SQL decimal-to-integer conversion is the backend's job and must check for lost digits.
-- **Unique leaf key:** `(customerId, securitiesCode, warehouseCode, businessDate)`. Duplicates are rejected by the builder before hashing. On-chain duplicate detection is impossible without revealing leaves.
-- **Text:** UTF-8, Unicode NFC. Persian characters are allowed in codes. Arabic/Persian Yeh/Kaf are **not** merged (would merge different codes). ZWNJ and control/format characters are rejected in codes.
-- **Dates:** chain and leaf use Gregorian `YYYYMMDD` only. Jalali conversion (`src/jalali.js`) is for input/display only and never enters a hash. Business timezone (e.g. Asia/Tehran) is a backend convention; the chain stores a date.
-- **Leaf hash (OpenZeppelin StandardMerkleTree `standard-v1`):** `keccak256(keccak256(abi.encode(types, values)))`. Double hashing blocks the 64-byte second-preimage/allocation ambiguity; `abi.encode` gives unambiguous field boundaries. Node hash: `keccak256(sorted(a,b))`. Tree layout matches `@openzeppelin/merkle-tree` exactly (tested root and proof equality for sizes 1..100 and against Solidity `LeafHasher` + `MerkleProof`).
-- **Salts:** `crypto.randomBytes(32)` per leaf, never reused. The plaintext manifest (all records + salts) is encrypted with AES-256-GCM using a 32-byte key from KMS/HSM. `manifestHash = keccak256(UTF-8 bytes of canonical JSON)` is stored on-chain. Back up encrypted manifests and keys separately; losing a salt loses verification of that record.
+- No floats, no `1e6` scaling; all amounts are exact integers.
+- Leaf key = `(customerId, securitiesCode, warehouseCode, businessDate)`; duplicates are rejected.
+- Leaf hash = `keccak256(keccak256(abi.encode(types, values)))` (OpenZeppelin standard-v1).
+- Node hash = `keccak256(min(a,b) || max(a,b))`; leaves sorted ascending; heap layout identical to `@openzeppelin/merkle-tree` (tested for sizes 1..100). Single leaf: root = leaf hash; empty tree is rejected.
+- Jalali conversion is input/display only; it never enters a hash.
 
-## 5. Privacy and proof disclosure
+## 5. Snapshot data vs manifest and canonicalization
 
-**Public on-chain:** business date, root version, root, manifest hash, record count, publish timestamp, uploader address, total root count, events. This reveals that a root exists for a date, the daily record count, and that a correction (version 2+) was published. It does not reveal any customer, code, quantity, debt, salt or leaf hash.
+Two documents:
 
-**A proof bundle contains exactly one leaf:** `customerId`, `securitiesCode`, `warehouseCode`, `assetQuantity`, `assetUnit`, `debtAmountRial`, `businessDate`, its `salt`, `leafHash`, the Merkle proof (sibling hashes, ~17 for 100,000 records, 20 for 1,000,000), root, date, version, recordCount. It never contains the manifest or other records.
+1. **Snapshot data (sensitive, only inside the encrypted backup):** `schema` (`warehouse-snapshot-backup-v4`), `schemaVersion` (`warehouse-snapshot-v4`), `snapshotId`, `leafDomain`, `leafTypes`, `businessDate`, `version`, `recordCount`, `merkleRoot`, `createdAt`, `records[]` (each with salt).
+2. **Manifest (public, no customer data, no salts):**
 
-**What a verifier learns:** that the disclosed record is in the tree with that root, and the tree size (already public). Sibling hashes reveal nothing about other customers. Fresh salts make different dates and different leaves unlinkable on-chain.
-
-**Who sees what:**
-- **Customer:** own record, own salt, own proof. Nothing about other customers.
-- **Regulator / exchange:** only the specific customer record + proof they are entitled to verify, through an access-controlled channel. No manifest, no other leaves, no other salts.
-- **Public:** roots and counts only.
-
-**Rules:** never send a whole manifest or multiple leaves to a verifier; do not send real proofs or leaf hashes in on-chain transactions (calldata is public) — verify off-chain against `getRoot`, or call `verifyProof` as `eth_call`; an RPC provider still sees read requests. A leaked salt exposes one record only; losing a salt loses that record's verification. Record count, dates, correction versions and publish times cannot be hidden without padding (not implemented).
-
-## 6. Security model and limitations
-
-| Topic | Position |
-|---|---|
-| Data on-chain | only root, manifest hash, count, date, version, timestamp. No PII, no financial data, no salts. |
-| Trust | uploader is trusted to submit correct snapshots; chain proves existence/integrity, not correctness. |
-| Keys | admin and uploader separated; two-step delayed admin transfer. Production: multisig + HSM/KMS. Lost admin key can be replaced only via the two-step flow; a lost uploader key can be replaced by admin. |
-| Replay | version must equal latest + 1 per date. Old roots never overwritten. |
-| DoS | constant gas, no loops, no external calls, no ETH handling. `verifyProof` is view and costs only calldata. |
-| Dependencies | OpenZeppelin 5.6.1, ethers 6.18, @noble/hashes 1.8. `npm audit --omit=dev`: 0 vulnerabilities. Dev-only `@openzeppelin/merkle-tree` has transitive moderate advisories; it is not shipped in runtime code. |
-| Upgradeability | none. Immutable contract; new schema = new contract + new domain tag. |
-| Salts | encrypted manifest, separate key backup; no on-chain hashing helper with salts (only test-only `LeafHasher`, never deployed). |
-| Remaining risks | compromised uploader key can anchor wrong snapshots (detectable, not preventable on-chain); metadata leak (counts/dates/versions); lost salts/keys = unverifiable records; RPC/legal access constraints (§11). |
-
-## 7. Installation and local use
-
-Requirements: Node 22, npm 10, Anvil (Foundry) for the local flow.
-
-```bash
-npm install
-npm run compile
-npm test
+```json
+{
+  "schema": "warehouse-snapshot-manifest-v4",
+  "schemaVersion": "warehouse-snapshot-v4",
+  "snapshotId": "0x...",
+  "businessDate": 20261201,
+  "version": 1,
+  "recordCount": 3,
+  "merkleRoot": "0x...",
+  "encryptedBackupHash": "0x...",
+  "encryptionVersion": 1,
+  "createdAt": "2026-12-01T21:00:00.000Z"
+}
 ```
 
-One-command local flow (starts Anvil on 127.0.0.1:8547, deploys, builds v1, publishes, proves, verifies, builds corrected v2, publishes, verifies v1 still valid, checks replay and unauthorized call):
+**Canonical JSON** (project subset of RFC 8785 / JCS): object keys sorted by UTF-16 code units, no whitespace, arrays keep order, strings escaped with standard JSON escaping, numbers must be safe integers (large integers travel as decimal strings), `undefined` properties omitted. `manifestHash = keccak256(UTF-8(canonicalJson(manifest)))`. `encryptedBackupHash = keccak256(ciphertext bytes)`.
 
-```bash
-npm run local:flow
+**Golden vectors:** `vectors/golden-vectors.json` contains fixed-salt/fixed-IV vectors for leaf hash, snapshot, envelope canonical JSON, manifest canonical JSON/hash, encryptedBackupHash, snapshotId and proof. `test/goldenVectors.test.js` checks Node.js; `dotnet/CanonicalVectors` is a dependency-free .NET verifier (canonical JSON, keccak256, ABI encoding) that checks the same file:
+
+```
+npm run vectors:dotnet
 ```
 
-Manual Anvil flow:
+Result during this review: both Node.js (6 golden tests) and .NET (7 checks) pass.
 
-```bash
-npm run node:local                      # terminal 1: anvil --port 8545
-# terminal 2: set ADMIN_ADDRESS and UPLOADER_ADDRESS in .env
-npm run deploy:local
-```
+## 6. Backup and recovery
 
-Snapshot CLI (encrypted manifest; `--key` or `MANIFEST_ENCRYPTION_KEY`):
+### Backup package
 
-```bash
-# records.json: array of {customerId, securitiesCode, warehouseCode, assetQuantity, assetUnit, debtAmountRial}
-npm run snapshot:build -- --input records.json --date 20261201 --version 1 --out manifest.enc.json --key 0x...
-npm run snapshot:proof -- --manifest manifest.enc.json --key 0x... --customer 0000000001 --securities SEC-A --warehouse WH-1 --out proof.json
-npm run snapshot:verify -- --proof proof.json --manifest manifest.enc.json --key 0x... --root 0x... --manifest-hash 0x...
-# optional on-chain check (view calls only) against a local node:
-npm run snapshot:verify -- --proof proof.json --rpc http://127.0.0.1:8545 --contract 0x... --manifest manifest.enc.json --key 0x...
-```
+- Pipeline: canonical JSON snapshot data -> **gzip compression** -> **AES-256-GCM** (12-byte random IV per encryption, 16-byte authentication tag) -> envelope:
+  `{ envelopeVersion: 1, encryptionVersion: 1, algorithm: "aes-256-gcm", compression: "gzip", iv, tag, ciphertext(base64) }`.
+- Envelope and manifest are stored as canonical JSON files per snapshot folder: `manifest.json`, `backup.enc.json`.
+- The plaintext backup is never written to disk by these tools; only the encrypted envelope is stored.
+- `encryptedBackupHash = keccak256(ciphertext)` is included in the manifest, so the on-chain `manifestHash` binds the chain record to the exact ciphertext.
+- Authentication tag is verified on decrypt; wrong key or any tampering fails with a distinct error. IV is never reused (fresh random 96-bit nonce; injected IV exists only for golden vectors).
+- **Key management:** code accepts a 32-byte key value. No KMS/HSM client is implemented (not faked). Production requirement: data-encryption key obtained from a KMS/HSM, wrapped by a separate key-encryption key; keys are never stored next to backups, never in Git, never passed on the command line (env is supported for local tooling only).
 
-Verification example (JS API):
+### Independent storage
 
-```js
-const { buildSnapshot, createProof, verifyOnChain } = require("./src");
-const { manifest, root, manifestHash } = buildSnapshot({ businessDate: 20261201, version: 1, records });
-await registry.connect(uploader).publishRoot(20261201, 1, root, manifestHash, manifest.recordCount);
-const proof = createProof(manifest, { customerId, securitiesCode, warehouseCode });
-const result = await verifyOnChain(proof, registry, { manifest, expectedManifestHash: manifestHash });
-// result.valid === true; proof for an old version still verifies with that version's root
-```
+Destination interface: `{ name, describe(), put(snapshotId, files), get(snapshotId) }`.
 
-## 8. Tests and checks (actual results)
+- `DirectoryDestination` is the shipped adapter. `immutable: true` gives write-once behavior (different content for an existing snapshot is refused; identical bytes are idempotent).
+- The workflow requires **at least two independent destinations plus one immutable copy**, all at distinct locations (`assertDestinations`).
+- Object storage (S3-compatible), WORM storage and offline media need separate adapters that implement the same interface. **They are not implemented in Phase 1.**
+- Operational target is 3-2-1-1-0: 3 copies, 2 storage types/environments, 1 off-site, 1 immutable/offline, 0 unverified restore errors.
 
-- `npm test`: **71 passing** (normalize, Jalali, Merkle vs OpenZeppelin, snapshot/manifest/encryption, proofs, JS↔Solidity leaf/proof interop, contract roles/versioning/errors/events/admin delay/verifyProof/old versions).
-- `npm run coverage`: `DailyRootRegistry.sol` **100% lines, 100% statements, 100% functions, 86.36% branches** (uncovered branches are date-validation boundaries).
-- `npm run local:flow`: all checks PASS (Anvil deployment, separated roles, v1 publish gas 140,089, proof local + on-chain, tamper rejection, v2 publish gas 105,889, v1 still valid, replay rejected, stranger rejected).
-- 1,000,000-record benchmark (`node --max-old-space-size=6144 scripts/benchmark.js --records 1000000`): 1,000,000 synthetic leaves with fresh salts; leaf hashing **115,969 ms**, tree build **22,230 ms**, total **138,199 ms**; proof length 20; peak RSS **1,259.8 MB** (heap after tree 239.1 MB). Synthetic data only; includes salt generation and hashing.
-- `npm run gas` (`REPORT_GAS=1`): `publishRoot` min **105,877**, max **140,089**, avg **128,671** gas (18 calls). Old contract measured before removal: `submitSnapshot` **95,308**; `submitSnapshotBatch(100)` **5,046,898** (**50,468**/item).
-- Slither 0.11.3 with local solc 0.8.26 (`slither . --solc <solc-0.8.26>`): **no High or Medium findings**. 38 results total, all informational/low: OZ `Math` library patterns, assembly/test-only helper, pragma complexity `>=0.8.26 <0.9.0`, and `block-timestamp` in `publishRoot` (intentional: `publishedAt`). Test-only `LeafHasher` is never deployed.
-- `npm audit --omit=dev`: **0 vulnerabilities**. Full audit lists moderate transitive advisories under the dev-only `@openzeppelin/merkle-tree` dependency.
-- Foundry fuzz suite: not added (Hardhat coverage + interop tests already cover the contract; `forge` solc download was not verified). No claim is made that it ran.
+### Publish workflow (`src/publisher.js`)
 
-### Gas/cost comparison
+1. Build snapshot; if a verified backup for the same `snapshotId` already exists in the first destination and matches the input records, reuse it exactly (idempotent resume).
+2. Otherwise seal: build snapshot, compress + encrypt, build manifest.
+3. Store manifest + backup in all destinations, then read every copy back and verify manifest hash and ciphertext hash.
+4. Only then publish on-chain.
 
-| Method | Gas per 100,000 records/day | Relative |
+Failure handling (all tested): backup/encryption/storage/manifest failures stop before any transaction; a failed or timed-out transaction never deletes backups; retries re-read chain state and return `already-published` if the earlier attempt landed; partial-failure reruns reuse the stored backup (salts/root unchanged); a conflict (same version, different content) is rejected without touching backups.
+
+### Recovery workflow (`src/recovery.js`)
+
+Separate checks, reported independently:
+
+1. Validate manifest shape.
+2. Verify ciphertext hash equals `manifest.encryptedBackupHash`.
+3. Decrypt (AES-256-GCM tag verification) and gunzip; obtain key via the configured key-management process.
+4. Confirm decrypted payload belongs to the manifest (`snapshotId`, date, version, count, root, createdAt).
+5. Rebuild the Merkle tree, compare local root with manifest root and record count.
+6. Compare manifest hash with the expected/on-chain hash.
+7. Compare with on-chain record: root, manifestHash, recordCount, snapshot identity.
+8. Restore records via the target interface `{ restore(snapshotId, records), read(snapshotId) }`, then validate the restore (count, duplicate keys, field equality) as a separate `restoreSnapshot` result.
+
+`MemoryRestoreTarget` is an in-memory target for tests/local validation only. **A SQL Server restore adapter is external and not implemented.** A successful Merkle check is never reported as a successful restore.
+
+## 7. Security review
+
+| Severity | Finding | Status |
 |---|---|---|
-| Old: one tx per customer | 95,308 × 100,000 = 9,530,800,000 | 73,900× |
-| Old: batches of 100 | 5,046,898 × 1,000 = 5,046,898,000 | 39,100× |
-| New: one daily root | ~128,671 (measured avg, fixed) | 1× |
-| New: 1,000,000 records/day | still ~128,671 (one tx) | constant |
+| Medium | Event/record had no publishing account, so operator attribution was impossible | Fixed: `publisher` stored and emitted (indexed) |
+| Medium | Admin could grant `UPLOADER_ROLE` to itself and break role separation; admin transfer to a publisher could merge roles | Fixed: `_grantRole` blocks both directions; tests added |
+| Medium | Manifest did not bind the encrypted backup; no ciphertext hash; no compression before encryption; backup workflow/idempotency missing | Fixed: `encryptedBackupHash`, gzip before AES-GCM, backup-first workflow, resume/retry tests |
+| Medium | CLI `publish` printed plaintext snapshot data and salts to stdout | Fixed: public summary output only |
+| Low | Trade-off: version is `latestVersion + 1`, so two concurrent publishers cannot race; the loser must re-read and publish version+1 (expected daily operational model, no funds at risk) | Accepted, documented |
+| Low | Old versions are not revoked on correction; consumers must select the version they trust (or latest) | Accepted, documented; all versions kept forever by requirement |
+| Informational | Slither 0.11.3: 0 High, 0 Medium; 38 informational/low across OpenZeppelin libraries and test helper (timestamps in OZ admin rules, math patterns, pragma complexity, assembly in test helper) | Reviewed, accepted |
+| Process | No independent audit, no KMS/HSM, no multisig, single-operator deployment rehearsal only; keys are env-based in scripts | **Unresolved** — required before production |
 
-At 1 gwei, 100,000 records/day costs ~9.53 ETH (old single) or ~5.05 ETH (old batches) vs ~0.000129 ETH (daily root). At 0.01 gwei on an L2 it is ~0.046 ETH vs ~0.0000013 ETH. The daily root cost does not grow with record count.
+Checked and covered by tests: unauthorized publication, role escalation, revocation, invalid role combinations, duplicate/replayed/skipped versions, invalid roots/hashes/counts, tampered leaves/salts/proofs, manifest mismatch, backup hash mismatch, nonce reuse (fresh IV), wrong key/tag, canonicalization tampering, integer range/overflow (`uint256`, `uint32`, safe integers), reentrancy (no external calls), unsafe calls (none), event contents, network configuration (Arbitrum Sepolia only, chain-ID checked), private-key handling (env only, never logged).
 
-## 9. Testnet configuration (prepared, not deployed)
+## 8. Testing results
 
-Networks configured in `hardhat.config.js`: `sepolia`, `arbitrumSepolia` (421614), `baseSepolia` (84532), `optimisticSepolia` (11155420). Env variables in `.env.example`: RPC URLs for each, `DEPLOYER_PRIVATE_KEY` (throwaway gas wallet, no role), `ADMIN_ADDRESS`, `UPLOADER_ADDRESS`, `ADMIN_TRANSFER_DELAY` (default 172800), explorer API keys.
+All checks were run on this Windows machine (see §9 for hardware):
 
-Steps (after your approval and legal review):
+| Check | Result |
+|---|---|
+| `npm test` (Hardhat) | **98 passing, 0 failing** |
+| `npm run coverage` | `DailyRootRegistry.sol`: 100% statements, 100% functions, 100% lines, 87.5% branches |
+| `npm run local:flow` (Anvil end-to-end) | **LOCAL FLOW: PASS** (see list below) |
+| `npm run vectors:dotnet` | **DOTNET GOLDEN VECTORS: PASS** (7/7) |
+| `npm run gas` | pass; see gas table below |
+| `npm run bench` | pass; see §9 |
+| Slither | 0 High, 0 Medium, 38 info/low |
+| `npm audit --omit=dev` | 0 vulnerabilities (transitive dev-only advisories under `@openzeppelin/merkle-tree` are not in production runtime) |
+| Deployment script rehearsal (Anvil localhost) | deploy -> role checks -> grant second uploader -> read-only validation: PASS |
+| CLI smoke (Anvil localhost) | publish -> proof -> verify -> recover -> hash-manifest: `valid: true` |
+| Public testnet deployment | **Not executed** (prohibited) |
 
-1. Copy `.env.example` to `.env`, fill RPC + keys. Use a throwaway wallet with test funds only.
-2. Check that the chosen testnet is still supported and that RPC access is allowed from your jurisdiction.
-3. `npx hardhat run scripts/deploy.js --network arbitrumSepolia` (or another configured network).
-4. Verify: `npx hardhat verify --network arbitrumSepolia <ADDRESS> "<ADMIN>" "<UPLOADER>" <DELAY>`.
-5. Grant nothing else: uploader publishes, admin manages roles.
-6. Re-check roles on-chain with `hasRole`. Never put real data on a testnet.
+Test files: `DailyRootRegistry.test.js` (roles, separation, publisher attribution, two publishers, versions, events, bounds), `merkle.test.js` (OZ compatibility, odd sizes, single leaf, tamper, determinism), `snapshot.test.js`, `backup.test.js` (compression, IV, tag, hash, destinations, immutable copy, storage failure), `proof.test.js`, `leafInterop.test.js` (JS/Solidity leaf equality, on-chain proofs, old versions), `e2e.test.js` (full workflow, recovery checks, idempotency, retry after chain/storage failure, timeout recovery, conflict, version gap, tamper/mismatch cases, restore failure), `goldenVectors.test.js`, `normalize.test.js`, `jalali.test.js`.
 
-**Not deployed by this work. No testnet or mainnet transactions were sent.**
+`npm run local:flow` prints PASS for: role separation; admin grants second publisher; 3 verified backup copies; on-chain record matches manifest and publisher; local proof; on-chain proof; single-leaf disclosure; tampered leaf rejected; encrypted backup recovers and matches on-chain root; manifest hash matches canonical manifest; restored records validate; duplicate submission idempotent; v2 correction by second operator; old v1 proof still verifies; v1 kept as history; replay rejected; stranger rejected.
 
-## 10. Network and sanctions assessment (for legal review — not legal advice)
+## 9. Performance benchmark
 
-Operator is in Iran. This section flags blockers; it does **not** propose any way around restrictions.
+Command: `npm run bench` (`node scripts/benchmark.js`); synthetic data. Environment: 13th Gen Intel Core i5-13500H (16 logical CPUs), 13.2 GB RAM, Windows 11 x64 (win32 10.0.26300), Node.js v22.16.0. No disk or network I/O included.
 
-- **Sanctions:** Iran is subject to broad US sanctions (OFAC) and related restrictions. Most major RPC providers, block explorers, faucets and wallet infrastructure are US-linked and their terms restrict use from sanctioned jurisdictions, may geoblock, and may suspend accounts. Ethereum L2s (Arbitrum, Optimism, Base) have US-linked foundations/companies; Base is a Coinbase product. Tooling sources (npm, GitHub, Foundry binaries) may also restrict access. **Legal review is a mandatory blocker before using any public RPC, testnet faucet, exchange, or mainnet funds.** Do not attempt to bypass restrictions.
-- **Testnets:** Sepolia, Arbitrum Sepolia, Base Sepolia and Optimism Sepolia are configured from public documentation only. Testnet longevity is not guaranteed; re-check status before use. Faucets usually need a mainnet balance or account and may block access.
-- **Availability:** public RPC endpoints are free but rate-limited and not suitable for production; paid providers require KYC/ToS that may exclude Iran. Any mainnet use also needs a funded wallet, which touches sanctions and exchange rules.
+| Phase | Size | Result |
+|---|---|---|
+| Leaf hashing | 1,000,000 | 106,235 ms |
+| Merkle tree build | 1,000,000 | 19,097 ms |
+| Total tree | 1,000,000 | 125,332 ms; peak RSS 1,256.2 MB; proof length 20; proof verify 1 ms |
+| Snapshot build (normalize + salts + sort + tree) | 100,000 | 13,426 ms |
+| Seal (build + gzip + AES-256-GCM + manifest) | 100,000 | 14,356 ms (encryption part ~930 ms) |
+| Ciphertext size | 100,000 | 5,081,614 bytes (compressed + encrypted) |
+| Decrypt + gunzip | 100,000 | 742 ms |
+| Full recovery verification (hash + decrypt + rebuild + root compare) | 100,000 | 13,389 ms |
+| Proof creation | 100,000 | 12,740 ms; verify 2 ms; proof length 17 |
+| In-memory restore + validation | 100,000 | 876 ms |
+| Contract gas: `publishRoot` | — | min 128,407 / max 162,631 / avg 153,850 |
+| Contract deployment gas | — | 1,323,083 (2.2% of block limit in Hardhat) |
 
-**L2 comparison (for the chain option):**
+One root transaction per day regardless of record count (100,000 records = 1 transaction). The 1,000,000-record tree benchmark is feasible in this environment; the backup/recovery phase was measured at 100,000 records (the 1M full snapshot plus backup was not measured; extrapolation is not claimed).
 
-| Option | Cost | Security / DA | Maturity | Integration | Access constraints | Notes |
-|---|---|---|---|---|---|---|
-| Arbitrum One | low (L1 DA + L2 fee) |fault proofs, Ethereum DA | high, large TVL | excellent EVM tooling, Hardhat support | US-linked foundation; ToS/sanctions may block | Best tooling and track record |
-| OP Mainnet | low | fault proofs, Ethereum DA | high | excellent, OP Stack | US-linked Optimism Foundation | Similar to Arbitrum |
-| Base | low | OP Stack, Ethereum DA (Coinbase-operated sequencer) | high growth | excellent | Coinbase/US ToS, centralization concerns | Higher regulatory/centralization exposure |
-| Polygon PoS | low | smaller validator set / different DA assumptions | mature | good | US/India-linked | Weaker security assumptions than rollups |
-| Signed roots + RFC 3161 trusted timestamp / WORM backup | very low | no public chain; relies on timestamp authority + storage | mature standard | simple HTTP/TSA, no wallet | TSA/cloud access may also be restricted | No public verifiability, but simplest and avoids chain risk |
-| Permissioned chain (e.g. Besu) | medium ops cost | consortium trust model | mature enterprise | requires infrastructure | still needs hosting/network access | Not trust-minimised; more operations |
+## 10. Deployment — Arbitrum Sepolia only
 
-**Recommendation:** **Arbitrum One** for the on-chain option, **only if legal counsel approves** use of the network and an accessible RPC provider. It has the strongest combination of low cost, Ethereum-level data availability, maturity and EVM tooling. If legal review blocks public L2 access, do **not** use a public chain; fall back to **signed daily roots + RFC 3161 timestamping + encrypted off-site WORM backups**, which needs no cryptocurrency or public RPC. Permissioned chains are not recommended at this scale (extra operations, weaker trust guarantee).
+| Item | Value |
+|---|---|
+| Network | Arbitrum Sepolia Testnet |
+| Chain ID | 421614 (validated from the RPC before any transaction) |
+| RPC | `https://sepolia-rollup.arbitrum.io/rpc` |
+| Explorer | `https://sepolia.arbiscan.io/` |
+| Contract | `DailyRootRegistry` (non-upgradeable) |
+| Constructor arguments | `(address admin, address uploader, uint48 initialAdminDelay)` |
+| Compiler | solc 0.8.26, optimizer 200, viaIR, evmVersion cancun |
 
-## 11. SQL Server + .NET integration (design only — not implemented)
+Required `.env` values (placeholders only in `.env.example`; `.env` is gitignored): `ARBITRUM_SEPOLIA_RPC_URL`, `DEPLOYER_PRIVATE_KEY`, `ADMIN_ADDRESS`, `UPLOADER_ADDRESS`, `UPLOADER2_ADDRESS` (optional second publisher), `ADMIN_TRANSFER_DELAY`, `ARBISCAN_API_KEY`, `CONTRACT_ADDRESS`, `ADMIN_PRIVATE_KEY` (role grant only), `UPLOADER_PRIVATE_KEY` (publishing only), `BACKUP_ENCRYPTION_KEY` (local only; production must use KMS/HSM).
 
-Keep it to three parts: **SQL Server, one .NET worker service, the chain**. No Kafka, Kubernetes or microservices.
+Roles:
+- **Admin** (`ADMIN_ADDRESS`): manages roles; must not publish.
+- **Uploader 1** (`UPLOADER_ADDRESS`): publisher.
+- **Uploader 2** (`UPLOADER2_ADDRESS`): second publisher; granted by admin after deploy.
+- Deployer: pays gas, receives no role.
 
-1. **Detect that the daily calculation is finished** — not only a clock window. The existing 21:00–08:00 window is configurable (`BusinessDate`, `WindowStart`, `WindowEnd`, timezone `Asia/Tehran`). The source job writes a completion row (`DailyCalcCompleted(BusinessDate, RunId, CompletedAt, RowCount)`) in the same transaction as its final data. The service starts when both the window condition and the completion row are present (or when the completion signal arrives). It does not rely on polling a clock alone.
-2. **Consistent reads** — read the day's rows inside one `SNAPSHOT` (or `REPEATABLE READ`) transaction; record the source max `RowVersion`/timestamp; freeze the extract. Never read while the calculation job is still writing. Recompute only from a frozen extract.
-3. **Snapshot date and version** — `SnapshotRuns(BusinessDate, Version, Status, SourceExtractHash, ManifestHash, Root, RecordCount, TxHash, BlockNumber, BlockHash, PublishedAt, Attempts, LastError)` with unique key `(BusinessDate, Version)`. Determine version = on-chain `latestVersion(date) + 1`; if the extract hash equals the current version's manifest, do nothing (idempotent). Old versions remain.
-4. **Build and save snapshot** — build manifest (sorted by leaf key, fresh salts), encrypt with KMS/HSM key, write encrypted manifest to off-site storage, persist manifest hash and file reference in `SnapshotRuns` before submitting. Duplicate leaf key aborts the run and alerts.
-5. **Submit root** — `.NET` service signs with the uploader key (HSM/KMS preferred, separated from admin). Before sending, read `latestVersion(date)`; if it changed, re-evaluate (never overwrite). Submit `publishRoot`; store `TxHash` immediately after broadcast.
-6. **Confirm finality** — wait for receipt and block; on L2 wait for the confirmation depth and, if policy requires, L1 finality of the batch. Store `BlockNumber`, `BlockHash`, `publishedAt`. Mark `Finalized`. On-chain root must equal the manifest root and `manifestHash`; a mismatch is a critical alert.
-7. **Safe retries / duplicates** — a retry reloads `SnapshotRuns` by `(BusinessDate, Version)`: if a tx hash exists, check its status on-chain instead of sending again; if pending, wait or replace only with the same version/root; never send two different roots for the same version. Unique constraints + row locks prevent two workers building the same version. A version mismatch from chain means re-read state and rebuild as the next version.
-8. **Alerting** — missing root after cutoff, failed/unauthorized tx, version conflict, manifest hash/root mismatch, finality timeout, record count anomaly, backup/decryption failure, RPC errors. One alert channel with severity levels.
-9. **Disaster recovery** — encrypted off-site backups of SQL data, encrypted manifests (all salts), encryption keys separately, wallet/HSM recovery material. Test restore regularly: restoring DB without manifests/salts is not enough. Losing salts makes records unverifiable; hashes cannot restore deleted data. Document RPO/RTO; chain roots can be re-read, off-chain data must be restored from backup.
+Exact commands (prepared, **not executed against a public network**):
 
-## 12. Roadmap and mainnet readiness
+```bash
+# 1. Deploy (validates network name, chainId 421614, addresses, roles, bytecode)
+npm run deploy:arbitrumSepolia
 
-- **Done:** local Anvil flow, contract, off-chain tools, tests, benchmark, gas report, READMEs.
-- **Next:** legal/sanctions review; testnet dry run (no real data); .NET service design review.
-- **Later (approx. 6 months):** L2 mainnet.
+# 2. Verify source
+npx hardhat verify --network arbitrumSepolia <CONTRACT_ADDRESS> "<ADMIN_ADDRESS>" "<UPLOADER_ADDRESS>" <DELAY_SECONDS>
 
-**Mainnet readiness checklist (not all done):**
+# 3. Grant second publisher (run by the admin wallet)
+ADMIN_PRIVATE_KEY=... npm run grant-uploader -- --network arbitrumSepolia --contract <CONTRACT_ADDRESS> --account <UPLOADER2_ADDRESS>
 
-- [ ] Independent smart contract audit + fixes + re-audit
-- [ ] Legal and sanctions approval for network, RPC provider, wallet and data residency
-- [ ] Production key management: admin multisig, uploader key in HSM/KMS, tested two-step transfer, backup keys
-- [ ] Monitoring and alerting (root missing, version conflict, finality, mismatch), on-call runbook
-- [ ] Backup/restore drill proving manifests, salts, keys and DB can be restored
-- [ ] Testnet dry run with synthetic data and full verification by all three verifier groups
-- [ ] RPC redundancy (at least two providers/allowed paths), rate limits, reorg/finality policy
-- [ ] Re-run tests, coverage ≥ 95%, Slither (no high/medium), dependency audit, gas report
-- [ ] Source verification on explorer, contract address + ABI + deployment record
-- [ ] Incident response plan (compromised uploader, admin loss, wrong snapshot correction procedure)
-- [ ] Explicit written approval from the owner before any mainnet deployment
-- [ ] Confirm no real customer data on testnet; production data handling and retention policy approved
+# 4. Read-only validation (bytecode, admin, publishers, separation)
+CONTRACT_ADDRESS=<CONTRACT_ADDRESS> ADMIN_ADDRESS=<ADMIN_ADDRESS> \
+UPLOADER_ADDRESS=<UPLOADER_ADDRESS> UPLOADER2_ADDRESS=<UPLOADER2_ADDRESS> \
+npm run validate:deploy -- --network arbitrumSepolia
 
-**This project is not audited and not production-secure. No mainnet deployment.**
+# 5. Test publication with synthetic data only (backup-first, 2 destinations + immutable)
+UPLOADER_PRIVATE_KEY=... BACKUP_ENCRYPTION_KEY=... npm run snapshot:publish -- \
+  --input <synthetic-records.json> --date <YYYYMMDD> --version 1 \
+  --dest <dir1> --dest <dir2> --immutable <dir3> \
+  --rpc https://sepolia-rollup.arbitrum.io/rpc --contract <CONTRACT_ADDRESS>
+
+# 6. Read back the published snapshot and confirm the transaction on Arbiscan
+npm run validate:deploy -- --network arbitrumSepolia --date <YYYYMMDD> --version 1
+```
+
+Post-deploy validation must confirm: bytecode exists, `defaultAdmin` is the admin, admin has `DEFAULT_ADMIN_ROLE` and no `UPLOADER_ROLE`, each publisher has `UPLOADER_ROLE` and no `DEFAULT_ADMIN_ROLE`, the test publication is readable, and the transaction is visible at `https://sepolia.arbiscan.io/tx/<TX_HASH>`. No transaction hash or contract address exists yet because no public deployment was performed.
+
+Local rehearsal (executed, not public): `anvil --port 8545` then `npm run deploy:local`, `grant-uploader`, `validate:deploy` with `--network localhost` — all checks passed.
+
+## 11. Remaining manual actions
+
+1. Legal/sanctions review before any public-chain use.
+2. Create the admin, uploader and second-uploader wallets (admin as multisig/hardware wallet); fund the deployer for Arbitrum Sepolia gas.
+3. Human review of this release candidate, then explicit approval to deploy.
+4. Run the deployment + verification + gate commands in §10 on Arbitrum Sepolia and record the contract address and transaction hashes.
+5. Production key management: KMS/HSM for the backup encryption key (DEK/KEK separation) and for signing keys; remove env-based production keys.
+6. Implement and test real independent storage adapters (object storage, WORM/immutable storage, offline copy) implementing the destination interface.
+7. Implement and test the SQL Server restore adapter implementing `{ restore, read }` and integrate the daily snapshot service (.NET) using the golden vectors.
+8. Independent security audit before mainnet or real customer data.
+9. Verify a real restore from off-site/immutable copies (3-2-1-1-0: zero unverified restore errors).
+
+## 12. Commands summary
+
+```bash
+npm test                  # 98 tests
+npm run coverage          # contract coverage
+npm run local:flow        # Anvil full end-to-end flow
+npm run gas               # gas report
+npm run bench             # performance benchmark
+npm run vectors:dotnet    # .NET golden-vector verification
+npm run snapshot:build    # seal snapshot -> manifest.json + backup.enc.json
+npm run snapshot:publish  # backup-first publish to Arbitrum Sepolia
+npm run snapshot:proof    # create a single-leaf proof from an encrypted backup
+npm run snapshot:verify   # verify a proof locally or on-chain (eth_call)
+npm run snapshot:recover  # verify and recover from stored copies
+```

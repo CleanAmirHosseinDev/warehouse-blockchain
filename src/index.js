@@ -4,5 +4,9 @@ module.exports = {
   ...require("./manifest"),
   ...require("./jalali"),
   ...require("./snapshot"),
-  ...require("./proof")
+  ...require("./backup"),
+  ...require("./storage"),
+  ...require("./proof"),
+  ...require("./recovery"),
+  ...require("./publisher")
 };

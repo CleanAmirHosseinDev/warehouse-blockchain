@@ -1,39 +1,38 @@
 const { expect } = require("chai");
-const { buildSnapshot, createProof, verifyBundle, PROOF_SCHEMA } = require("../src/index");
+const {
+  buildSnapshot,
+  createManifest,
+  createProof,
+  verifyBundle,
+  PROOF_SCHEMA
+} = require("../src/index");
+const { DATE, makeRecords, clone } = require("./helpers");
 
-const DATE = 20261201;
-
-function records(overrides = {}) {
-  return [
-    { customerId: "0000000001", securitiesCode: "SEC-A", warehouseCode: "WH-1", assetQuantity: overrides.qty ?? "1500", assetUnit: "GRAM", debtAmountRial: "300000000" },
-    { customerId: "0000000002", securitiesCode: "SEC-B", warehouseCode: "WH-2", assetQuantity: "12", assetUnit: "KILOGRAM", debtAmountRial: "0" },
-    { customerId: "0000000003", securitiesCode: "زعفران-درجه۱", warehouseCode: "WH-3", assetQuantity: "45", assetUnit: "PIECE", debtAmountRial: "12500000" },
-    { customerId: "0000000004", securitiesCode: "SEC-A", warehouseCode: "WH-4", assetQuantity: "0", assetUnit: "GRAM", debtAmountRial: "4500000" }
-  ];
-}
-
-function clone(x) {
-  return JSON.parse(JSON.stringify(x));
-}
+const FAKE_BACKUP_HASH = "0x" + "ab".repeat(32);
 
 describe("proof (create, local verify, disclosure)", function () {
   let v1;
   let v2;
+  let m1;
+  let m2;
   let proof;
   const target = { customerId: "0000000002", securitiesCode: "SEC-B", warehouseCode: "WH-2" };
 
   before(function () {
-    v1 = buildSnapshot({ businessDate: DATE, version: 1, records: records(), createdAt: "t1" });
-    v2 = buildSnapshot({ businessDate: DATE, version: 2, records: records({ qty: "1600" }), createdAt: "t2" });
-    proof = createProof(v1.manifest, target);
+    v1 = buildSnapshot({ businessDate: DATE, version: 1, records: makeRecords(), createdAt: "t1" });
+    v2 = buildSnapshot({ businessDate: DATE, version: 2, records: makeRecords("1600"), createdAt: "t2" });
+    m1 = createManifest(v1.data, FAKE_BACKUP_HASH);
+    m2 = createManifest(v2.data, FAKE_BACKUP_HASH);
+    proof = createProof(v1.data, target);
   });
 
   it("creates a single-leaf proof bundle with no other records", function () {
     expect(proof.schema).to.equal(PROOF_SCHEMA);
+    expect(proof.snapshotId).to.equal(v1.snapshotId);
     expect(proof.businessDate).to.equal(DATE);
     expect(proof.version).to.equal(1);
     expect(proof.root).to.equal(v1.root);
-    expect(proof.recordCount).to.equal(4);
+    expect(proof.recordCount).to.equal(3);
     expect(proof.leaf).to.deep.equal({
       customerId: "0000000002",
       securitiesCode: "SEC-B",
@@ -49,15 +48,16 @@ describe("proof (create, local verify, disclosure)", function () {
     for (const node of proof.proof) expect(node).to.match(/^0x[0-9a-f]{64}$/);
     expect(proof.manifest).to.equal(undefined);
     expect(proof.records).to.equal(undefined);
+    expect(proof.data).to.equal(undefined);
 
     const text = JSON.stringify(proof);
-    for (const other of ["0000000001", "0000000003", "0000000004", "SEC-A", "WH-1", "WH-3", "WH-4", "زعفران-درجه۱"]) {
+    for (const other of ["0000000001", "0000000003", "SEC-A", "WH-1", "WH-3", "زعفران-درجه۱"]) {
       expect(text, `bundle must not contain ${other}`).to.not.include(other);
     }
   });
 
   it("finds a record with surrounding whitespace in lookup codes", function () {
-    const p = createProof(v1.manifest, {
+    const p = createProof(v1.data, {
       customerId: "0000000001",
       securitiesCode: "  SEC-A  ",
       warehouseCode: " WH-1 "
@@ -65,11 +65,21 @@ describe("proof (create, local verify, disclosure)", function () {
     expect(verifyBundle(p, { expectedRoot: v1.root }).valid).to.equal(true);
   });
 
-  it("verifies against root, manifest and manifest hash", function () {
+  it("verifies against root and public manifest", function () {
     const r = verifyBundle(proof, {
       expectedRoot: v1.root,
-      manifest: v1.manifest,
-      expectedManifestHash: v1.manifestHash
+      manifest: {
+        schema: m1.schema,
+        schemaVersion: m1.schemaVersion,
+        snapshotId: m1.snapshotId,
+        businessDate: m1.businessDate,
+        version: m1.version,
+        recordCount: m1.recordCount,
+        merkleRoot: m1.merkleRoot,
+        encryptedBackupHash: m1.encryptedBackupHash,
+        encryptionVersion: m1.encryptionVersion,
+        createdAt: m1.createdAt
+      }
     });
     expect(r.valid).to.equal(true);
     expect(r.checks).to.deep.equal({
@@ -107,7 +117,7 @@ describe("proof (create, local verify, disclosure)", function () {
     }
   });
 
-  it("rejects tampered proof, root, leaf hash and date mismatch", function () {
+  it("rejects tampered proof, root, leaf hash, snapshotId and date mismatch", function () {
     const badProof = clone(proof);
     badProof.proof[0] = "0x" + "ff".repeat(32);
     expect(verifyBundle(badProof, { expectedRoot: v1.root }).valid).to.equal(false);
@@ -129,21 +139,23 @@ describe("proof (create, local verify, disclosure)", function () {
     const badLeafDate = clone(proof);
     badLeafDate.leaf.businessDate = 20261202;
     expect(() => verifyBundle(badLeafDate)).to.throw(/does not match/);
+
+    const badId = clone(proof);
+    badId.snapshotId = v2.snapshotId;
+    expect(verifyBundle(badId, { manifest: m1 }).checks.manifestMatches).to.equal(false);
   });
 
-  it("rejects wrong manifest, wrong manifest hash and missing manifest", function () {
-    const wrongManifest = verifyBundle(proof, { manifest: v2.manifest });
+  it("rejects wrong manifest, tampered manifest and missing manifest", function () {
+    const wrongManifest = verifyBundle(proof, { manifest: m2 });
     expect(wrongManifest.valid).to.equal(false);
     expect(wrongManifest.checks.manifestMatches).to.equal(false);
 
-    const wrongHash = verifyBundle(proof, {
-      manifest: v1.manifest,
-      expectedManifestHash: "0x" + "11".repeat(32)
-    });
-    expect(wrongHash.valid).to.equal(false);
-    expect(wrongHash.checks.manifestHashMatches).to.equal(false);
+    const tamperedManifest = { ...m1, recordCount: 99 };
+    expect(verifyBundle(proof, { manifest: tamperedManifest }).checks.manifestMatches).to.equal(false);
 
-    expect(() => verifyBundle(proof, { expectedManifestHash: v1.manifestHash })).to.throw(/requires the plaintext manifest/);
+    expect(() => verifyBundle(proof, { manifest: { schema: "x" } })).to.throw(/unsupported manifest schema/);
+    expect(() => verifyBundle(proof, { expectedManifestHash: "0x" + "11".repeat(32) })).to.throw(/requires the plaintext manifest/);
+    expect(() => verifyBundle(proof, { manifest: m1, expectedManifestHash: "0x12" })).to.throw(/32-byte/);
     expect(() => verifyBundle(proof, { manifest: null })).to.throw(/manifest must be an object/);
   });
 
@@ -157,16 +169,19 @@ describe("proof (create, local verify, disclosure)", function () {
     expect(() => verifyBundle({ ...clone(proof), recordCount: 0 })).to.throw(/recordCount/);
     expect(() => verifyBundle({ ...clone(proof), leaf: null })).to.throw(/leaf must be an object/);
     expect(() => verifyBundle({ ...clone(proof), leaf: { ...clone(proof).leaf, salt: "0x12" } })).to.throw(/32-byte/);
-    expect(() => createProof(v1.manifest, { customerId: "0000000009", securitiesCode: "SEC-A", warehouseCode: "WH-1" })).to.throw(/not in this snapshot/);
-    expect(() => createProof(v1.manifest, { customerId: "bad", securitiesCode: "SEC-A", warehouseCode: "WH-1" })).to.throw(/10 ASCII digits/);
-    expect(() => createProof(v1.manifest, null)).to.throw(/needs customerId/);
+    expect(() => createProof(v1.data, { customerId: "0000000009", securitiesCode: "SEC-A", warehouseCode: "WH-1" })).to.throw(
+      /not in this snapshot/
+    );
+    expect(() => createProof(v1.data, { customerId: "bad", securitiesCode: "SEC-A", warehouseCode: "WH-1" })).to.throw(/10 ASCII digits/);
+    expect(() => createProof(v1.data, null)).to.throw(/needs customerId/);
+    expect(() => createProof(null, target)).to.throw(/must be an object/);
   });
 
   it("does not treat a v1 proof as a v2 proof", function () {
     const badVersion = clone(proof);
     badVersion.version = 2;
-    expect(verifyBundle(badVersion, { manifest: v2.manifest }).valid).to.equal(false);
-    const r = verifyBundle(proof, { manifest: v1.manifest, expectedRoot: v1.root });
+    expect(verifyBundle(badVersion, { manifest: m2 }).valid).to.equal(false);
+    const r = verifyBundle(proof, { manifest: m1, expectedRoot: v1.root });
     expect(r.valid).to.equal(true);
     expect(r.version).to.equal(1);
   });
