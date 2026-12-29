@@ -1,202 +1,187 @@
-const crypto = require("crypto");
-const zlib = require("zlib");
-const { ethers } = require("ethers");
-const { canonicalJson, manifestHash, parseKey } = require("./manifest");
-const { buildSnapshot, assertDataShape, assertManifest, createManifest, ENCRYPTION_VERSION } = require("./snapshot");
-
 /**
- * Encrypted backup package (Phase 1).
+ * .NET encrypted backup envelope adapter.
  *
- * Pipeline: canonical JSON bytes -> gzip compression -> AES-256-GCM
- * encryption with a fresh random 12-byte IV (96-bit nonce) per operation.
- * The 16-byte authentication tag is stored in the envelope and verified on
- * decrypt.
+ * Authoritative source (warehouse-management-server, Reporting.App):
+ *   Services/AesGcmSnapshotArtifactCipher.cs
+ *   Services/CustomerAssetSnapshotBackupService.cs
+ *   Dtos/SnapshotArtifactEnvelope.cs
  *
- * Envelope (public metadata + ciphertext):
- *   { envelopeVersion: 1, encryptionVersion: 1, algorithm: "aes-256-gcm",
- *     compression: "gzip", iv, tag, ciphertext (base64) }
+ * This module ONLY consumes .NET envelopes as-is:
+ *   { FormatVersion: 1, Algorithm: "AES-256-GCM", KeyId, SnapshotId,
+ *     ContentHash: sha256hex(ciphertext), Nonce: hex(12B),
+ *     Ciphertext: hex, AuthenticationTag: hex(16B) }
+ * It never creates its own backup format, never writes plaintext, never
+ * generates keys, and never applies gzip (the .NET envelope has none).
  *
- * encryptedBackupHash = keccak256(ciphertext bytes). It is stored in the
- * manifest, so the on-chain manifestHash binds the chain record to the
- * exact ciphertext. The plaintext backup is never written to disk and the
- * key is never stored beside the backup.
+ * Authentication model (both checks are independent and both are required):
+ *   1. ContentHash  = SHA-256(ciphertext) — integrity binding of the exact
+ *      ciphertext to the manifest. It does NOT authenticate anything by
+ *      itself; it detects corruption/mismatch.
+ *   2. AES-256-GCM  — decryption requires the correct 32-byte key, the GCM
+ *      authentication tag AND the exact AAD. ContentHash never replaces GCM
+ *      authentication.
  *
- * The key must come from a key-management process. This module accepts a
- * 32-byte key value; production MUST use a KMS/HSM to obtain it. No two
- * encryptions may reuse an IV with the same key; a fresh random IV is
- * generated for every call unless `iv` is injected (test vectors only).
+ * AAD layout (mirrors BuildAdditionalAuthenticatedData):
+ *   BE32(FormatVersion) || BE32len+UTF8(Algorithm) || BE32len+UTF8(KeyId)
+ *   || BE32len+UTF8(SnapshotId)
+ * Binding KeyId and SnapshotId into the AAD means substituting another
+ * existing key, or re-pointing the envelope at a different snapshot, fails
+ * authentication.
  */
 
-const ENVELOPE_VERSION = 1;
-const ALGORITHM = "aes-256-gcm";
-const COMPRESSION = "gzip";
-const IV_BYTES = 12;
-const TAG_BYTES = 16;
+const { createDecipheriv, createHash } = require("crypto");
+const { parseKey } = require("./manifest");
+const { fromHex } = require("./merkle");
 
-function newBackupKey() {
-  return "0x" + crypto.randomBytes(32).toString("hex");
+const ENVELOPE_FORMAT_VERSION = 1;
+const ALGORITHM = "AES-256-GCM";
+const NONCE_SIZE_IN_BYTES = 12;
+const TAG_SIZE_IN_BYTES = 16;
+
+function assertFixedHex(value, expectedBytes, fieldName, { allowAnyPositive = false } = {}) {
+  if (typeof value !== "string" || !/^(0x)?[0-9a-fA-F]+$/.test(value)) {
+    throw new Error(`Snapshot backup envelope field '${fieldName}' is not valid hex.`);
+  }
+  const plain = value.startsWith("0x") || value.startsWith("0X") ? value.slice(2) : value;
+  if (plain.length % 2 !== 0) {
+    throw new Error(`Snapshot backup envelope field '${fieldName}' has an invalid length.`);
+  }
+  if (expectedBytes > 0 && plain.length !== expectedBytes * 2) {
+    throw new Error(`Snapshot backup envelope field '${fieldName}' has an invalid length.`);
+  }
+  if (expectedBytes < 0 && plain.length === 0) {
+    throw new Error(`Snapshot backup envelope field '${fieldName}' has an invalid length.`);
+  }
+  return Buffer.from(plain, "hex");
 }
 
-function envelopeMeta() {
-  return {
-    envelopeVersion: ENVELOPE_VERSION,
-    encryptionVersion: ENCRYPTION_VERSION,
-    algorithm: ALGORITHM,
-    compression: COMPRESSION
-  };
-}
-
-function validateEnvelope(raw) {
-  let envelope = raw;
-  if (typeof raw === "string") {
+/** Accepts .NET PascalCase JSON (string or object) or camelCase objects. */
+function parseDotnetEnvelope(input) {
+  let raw = input;
+  if (typeof input === "string") {
     try {
-      envelope = JSON.parse(raw);
+      raw = JSON.parse(input);
     } catch (e) {
-      throw new Error("encrypted backup is not valid JSON");
+      throw new Error("Snapshot backup file is not a valid encrypted envelope.");
     }
   }
-  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
-    throw new Error("encrypted backup envelope must be an object");
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Snapshot backup envelope must be an object.");
   }
-  if (envelope.envelopeVersion !== ENVELOPE_VERSION) {
-    throw new Error("unsupported or malformed encrypted backup envelopeVersion");
-  }
-  if (envelope.encryptionVersion !== ENCRYPTION_VERSION) {
-    throw new Error("unsupported encryptionVersion");
-  }
-  if (envelope.algorithm !== ALGORITHM) throw new Error("unsupported backup encryption algorithm");
-  if (envelope.compression !== COMPRESSION) throw new Error("unsupported backup compression");
-  if (typeof envelope.iv !== "string" || typeof envelope.tag !== "string" || typeof envelope.ciphertext !== "string") {
-    throw new Error("unsupported or malformed encrypted backup envelope");
-  }
-  const iv = Buffer.from(envelope.iv, "hex");
-  const tag = Buffer.from(envelope.tag, "hex");
-  const ciphertext = Buffer.from(envelope.ciphertext, "base64");
-  if (iv.length !== IV_BYTES) throw new Error("invalid backup envelope IV length");
-  if (tag.length !== TAG_BYTES) throw new Error("invalid backup envelope tag length");
-  if (ciphertext.length === 0) throw new Error("backup envelope ciphertext is empty");
-  return { envelope, iv, tag, ciphertext };
-}
-
-/** keccak256 of the ciphertext bytes of an envelope. */
-function encryptedBackupHash(envelopeOrJson) {
-  const { ciphertext } = validateEnvelope(envelopeOrJson);
-  return ethers.keccak256(ciphertext);
-}
-
-/** Compresses and encrypts snapshot data. Returns envelope bytes and hash. */
-function encryptBackup(data, keyHex, options = {}) {
-  assertDataShape(data);
-  const key = parseKey(keyHex);
-  const plaintext = Buffer.from(canonicalJson(data), "utf8");
-  const compressed = zlib.gzipSync(plaintext, { level: 9 });
-
-  let iv;
-  if (options.iv !== undefined) {
-    if (!ethers.isHexString(options.iv) || ethers.getBytes(options.iv).length !== IV_BYTES) {
-      throw new Error("injected IV must be 12 bytes of hex");
-    }
-    iv = Buffer.from(ethers.getBytes(options.iv));
-  } else {
-    iv = crypto.randomBytes(IV_BYTES);
-  }
-
-  const cipher = crypto.createCipheriv(ALGORITHM, key, iv, { authTagLength: TAG_BYTES });
-  const ciphertext = Buffer.concat([cipher.update(compressed), cipher.final()]);
-  const tag = cipher.getAuthTag();
-
+  const pick = (pascal, camel) => (raw[pascal] !== undefined ? raw[pascal] : raw[camel]);
   const envelope = {
-    ...envelopeMeta(),
-    iv: iv.toString("hex"),
-    tag: tag.toString("hex"),
-    ciphertext: ciphertext.toString("base64")
+    formatVersion: pick("FormatVersion", "formatVersion"),
+    algorithm: pick("Algorithm", "algorithm"),
+    keyId: pick("KeyId", "keyId"),
+    snapshotId: pick("SnapshotId", "snapshotId"),
+    contentHash: pick("ContentHash", "contentHash"),
+    nonce: pick("Nonce", "nonce"),
+    ciphertext: pick("Ciphertext", "ciphertext"),
+    authenticationTag: pick("AuthenticationTag", "authenticationTag")
   };
-  const envelopeBytes = Buffer.from(canonicalJson(envelope), "utf8");
-  const hash = ethers.keccak256(ciphertext);
-
-  return {
-    envelope,
-    envelopeBytes,
-    encryptedBackupHash: hash,
-    plaintextBytes: plaintext.length,
-    compressedBytes: compressed.length,
-    ciphertextBytes: ciphertext.length
-  };
+  validateDotnetEnvelope(envelope);
+  return envelope;
 }
 
-/** Decrypts and decompresses a backup envelope. Throws on any auth failure. */
-function decryptBackup(envelopeOrJson, keyHex) {
-  const { envelope, iv, tag, ciphertext } = validateEnvelope(envelopeOrJson);
-  const key = parseKey(keyHex);
-  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv, { authTagLength: TAG_BYTES });
-  decipher.setAuthTag(tag);
-
-  let compressed;
-  try {
-    compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  } catch (e) {
-    throw new Error("backup decryption failed: wrong key or tampered data");
+function validateDotnetEnvelope(envelope) {
+  if (envelope.formatVersion !== ENVELOPE_FORMAT_VERSION) {
+    throw new Error(`Unsupported snapshot backup format version '${envelope.formatVersion}'.`);
   }
+  if (envelope.algorithm !== ALGORITHM) {
+    throw new Error(`Unsupported snapshot backup algorithm '${envelope.algorithm}'.`);
+  }
+  if (typeof envelope.keyId !== "string" || envelope.keyId.length === 0 ||
+      typeof envelope.snapshotId !== "string" || envelope.snapshotId.length === 0) {
+    throw new Error("Snapshot backup envelope is missing key or snapshot identity.");
+  }
+  assertFixedHex(envelope.nonce, NONCE_SIZE_IN_BYTES, "Nonce");
+  assertFixedHex(envelope.authenticationTag, TAG_SIZE_IN_BYTES, "AuthenticationTag");
+  assertFixedHex(envelope.ciphertext, -1, "Ciphertext");
+  assertFixedHex(envelope.contentHash, 32, "ContentHash");
+  return envelope;
+}
 
+function ciphertextBytes(envelope) {
+  return fromHex(envelope.ciphertext, "ciphertext");
+}
+
+/** SHA-256 of the ciphertext bytes (mirrors .NET ContentHash semantics). */
+function contentHashOf(envelope) {
+  return createHash("sha256").update(ciphertextBytes(envelope)).digest("hex");
+}
+
+function verifyContentHash(envelope) {
+  return contentHashOf(envelope) === String(envelope.contentHash).toLowerCase();
+}
+
+function be32(value) {
+  const buffer = Buffer.alloc(4);
+  buffer.writeInt32BE(value, 0);
+  return buffer;
+}
+
+function lengthPrefixed(value) {
+  const bytes = Buffer.from(String(value ?? ""), "utf8");
+  return Buffer.concat([be32(bytes.length), bytes]);
+}
+
+/** Mirrors AesGcmSnapshotArtifactCipher.BuildAdditionalAuthenticatedData. */
+function buildAdditionalAuthenticatedData(envelope) {
+  return Buffer.concat([
+    be32(envelope.formatVersion),
+    lengthPrefixed(envelope.algorithm),
+    lengthPrefixed(envelope.keyId),
+    lengthPrefixed(envelope.snapshotId)
+  ]);
+}
+
+/**
+ * Decrypts a .NET envelope. Throws a single non-leaky authentication error on
+ * any GCM/AAD failure (wrong key, modified ciphertext, modified tag, or
+ * envelope identity fields substituted).
+ */
+function decryptEnvelope(envelope, keyHex) {
+  validateDotnetEnvelope(envelope);
+  const key = parseKey(keyHex);
+  const decipher = createDecipheriv("aes-256-gcm", key, fromHex(envelope.nonce, "Nonce"));
+  decipher.setAuthTag(fromHex(envelope.authenticationTag, "AuthenticationTag"));
+  decipher.setAAD(buildAdditionalAuthenticatedData(envelope));
   let plaintext;
   try {
-    plaintext = zlib.gunzipSync(compressed);
+    plaintext = Buffer.concat([decipher.update(ciphertextBytes(envelope)), decipher.final()]);
   } catch (e) {
-    throw new Error("backup decompression failed: corrupted compressed data");
+    throw new Error(
+      "Snapshot artifact envelope failed authentication; it was modified or the key does not match. The artifact was not modified."
+    );
   }
-
-  let data;
-  try {
-    data = JSON.parse(plaintext.toString("utf8"));
-  } catch (e) {
-    throw new Error("decrypted backup is not valid JSON");
-  }
-  assertDataShape(data);
-  return data;
-}
-
-function verifyEncryptedBackupHash(envelopeOrJson, expectedHash) {
-  if (typeof expectedHash !== "string" || !ethers.isHexString(expectedHash, 32)) {
-    throw new Error("expected encryptedBackupHash must be a 32-byte hex string");
-  }
-  return encryptedBackupHash(envelopeOrJson).toLowerCase() === expectedHash.toLowerCase();
+  return plaintext.toString("utf8");
 }
 
 /**
- * Full sealing step: build snapshot -> compress + encrypt backup -> build
- * manifest with encryptedBackupHash -> manifestHash.
- * Returns everything needed to store and publish.
+ * Full consume path mirroring CustomerAssetSnapshotBackupService.RestoreAsync
+ * ordering: parse envelope -> verify ContentHash -> decrypt (GCM tag + AAD).
+ * Returns the envelope and the plaintext artifact JSON (never written anywhere).
  */
-function sealSnapshot({ businessDate, version, records, createdAt, saltFn, keyHex, iv }) {
-  const built = buildSnapshot({ businessDate, version, records, createdAt, saltFn });
-  const backup = encryptBackup(built.data, keyHex, { iv });
-  const manifest = createManifest(built.data, backup.encryptedBackupHash);
-  assertManifest(manifest);
-  return {
-    snapshotId: built.snapshotId,
-    root: built.root,
-    createdAt: built.createdAt,
-    data: built.data,
-    manifest,
-    manifestHash: manifestHash(manifest),
-    manifestBytes: Buffer.from(canonicalJson(manifest), "utf8"),
-    envelope: backup.envelope,
-    envelopeBytes: backup.envelopeBytes,
-    encryptedBackupHash: backup.encryptedBackupHash
-  };
+function decryptEnvelopeArtifact(envelopeInput, keyHex) {
+  const envelope = parseDotnetEnvelope(envelopeInput);
+  if (!verifyContentHash(envelope)) {
+    throw new Error("Snapshot backup content hash mismatch; the backup file is corrupted.");
+  }
+  const plaintext = decryptEnvelope(envelope, keyHex);
+  return { envelope, plaintext };
 }
 
 module.exports = {
-  ENVELOPE_VERSION,
+  ENVELOPE_FORMAT_VERSION,
   ALGORITHM,
-  COMPRESSION,
-  IV_BYTES,
-  TAG_BYTES,
-  newBackupKey,
-  validateEnvelope,
-  encryptedBackupHash,
-  verifyEncryptedBackupHash,
-  encryptBackup,
-  decryptBackup,
-  sealSnapshot
+  NONCE_SIZE_IN_BYTES,
+  TAG_SIZE_IN_BYTES,
+  parseDotnetEnvelope,
+  validateDotnetEnvelope,
+  ciphertextBytes,
+  contentHashOf,
+  verifyContentHash,
+  buildAdditionalAuthenticatedData,
+  decryptEnvelope,
+  decryptEnvelopeArtifact
 };

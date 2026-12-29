@@ -7,6 +7,27 @@ Tamper-evident anchoring for daily customer asset and debt snapshots of a commod
 - **Phase 1 status:** local (Hardhat / Anvil) complete and tested; Arbitrum Sepolia configuration ready; **nothing deployed**, no public transaction sent.
 - **No production data on-chain.** Synthetic data only. This project is **not audited** and not production-secure.
 
+## Phase 6/7 — .NET protocol synchronization (CURRENT)
+
+> The authoritative protocol is the .NET implementation in
+> `warehouse-management-server` (Reporting.App, Phases 1–5): SHA-256 hashing,
+> ordered (non-commutative) Merkle pairs with `0x00`/`0x01` domain separators,
+> odd-level last-node duplication, per-wallet .NET canonical records (F6
+> decimal strings; int64 as decimal strings), GUID artifact identity +
+> `(businessDate, version)` publication identity, SHA-256 manifest hash, and
+> .NET AES-256-GCM encrypted backup envelopes. This repository's JavaScript
+> pipeline and Solidity contracts are aligned to it; golden vectors are
+> generated from the .NET sources by `dotnet/DotNetGoldenVectors`
+> (`npm run vectors:generate`, fixture: `npm run vectors:e2e`).
+> Full mapping: [`docs/protocol-mapping.md`](docs/protocol-mapping.md).
+>
+> Sections 4–6 below describe the **superseded** legacy V3/Keccak pipeline and
+> are kept for history only (`vectors/golden-vectors.json` and
+> `dotnet/CanonicalVectors` are legacy artifacts). The registry's `verifyProof`
+> now takes `(businessDate, version, leaf, siblings[], isLeft[])` and uses the
+> native Solidity `sha256` precompile; OpenZeppelin `MerkleProof` is no longer
+> used. `npm run local:flow` runs on the Hardhat in-process network.
+
 ## Limits (read first)
 
 - **A Merkle root is not a backup.** Hashes cannot recover deleted data. Recovery needs the encrypted backup packages, the manifest and the encryption key. Lost salts or lost keys make records unverifiable/unrecoverable.

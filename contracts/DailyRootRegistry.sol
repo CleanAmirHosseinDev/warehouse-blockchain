@@ -2,7 +2,6 @@
 pragma solidity >=0.8.26 <0.9.0;
 
 import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
-import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 
 /**
  * @title DailyRootRegistry
@@ -13,8 +12,10 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
  * recordCount, publishedAt, publisher, totalRoots, and events. No customer
  * data, no salts, no leaf hashes, no backup contents.
  *
- * SNAPSHOT ID: a snapshot is identified by (businessDate, version). The
- * off-chain snapshotId is keccak256(abi.encode(businessDate, version)).
+ * SNAPSHOT ID: a publication is identified by (businessDate, version). The
+ * off-chain .NET artifact carries its own GUID identity (SnapshotId); the
+ * public manifest binds that GUID to (businessDate, version) and its
+ * manifestHash is anchored here. No keccak-derived identifier is used.
  *
  * VERSIONING: version starts at 1 for each business date. Every publish
  * must use latestVersion[date] + 1. Old versions are never overwritten or
@@ -30,9 +31,13 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
  *   in _grantRole for every grant path, including admin transfer).
  * - The deployer receives no role unless it is set as admin or uploader.
  *
- * VERIFICATION: anyone can read a root and verify a Merkle proof off-chain.
- * verifyProof() is a view function for eth_call use. Do not send real
- * proofs or leaf hashes in on-chain transactions: calldata is public.
+ * VERIFICATION: verifyProof() checks an ordered SHA-256 Merkle proof
+ * (leaf, siblings[], isLeft[]) against the stored root using Solidity's
+ * native sha256 precompile. Pairs are ORDERED (never sorted): isLeft=true
+ * means the computed node is the LEFT child, mirroring the authoritative
+ * .NET SnapshotMerkleTree. It is a view function for eth_call use. Do not
+ * send real proofs or leaf hashes in transactions: calldata — and even
+ * eth_call requests — are visible to the RPC provider.
  */
 contract DailyRootRegistry is AccessControlDefaultAdminRules {
     bytes32 public constant UPLOADER_ROLE = keccak256("UPLOADER_ROLE");
@@ -133,18 +138,43 @@ contract DailyRootRegistry is AccessControlDefaultAdminRules {
     }
 
     /**
-     * @notice Checks a Merkle proof against the stored root (view call only).
-     * @dev Use eth_call. Do not send real proofs in transactions.
+     * @notice Checks an ordered SHA-256 Merkle proof against the stored root.
+     * @dev Mirrors the authoritative .NET SnapshotMerkleTree.VerifyProof:
+     *      steps are processed bottom-up in order; siblings are NEVER sorted;
+     *      isLeft[i] == true means the computed node is the LEFT child:
+     *        current = sha256(0x01 || current  || sibling)   when isLeft
+     *        current = sha256(0x01 || sibling || current)   otherwise
+     *      Odd-level trees duplicate the final node as its own right sibling
+     *      off-chain; on-chain verification only walks the given steps.
+     *      Use eth_call only. The loop walks proof steps (log2 of the leaf
+     *      count), never customer records.
      */
     function verifyProof(
         uint32 businessDate,
         uint32 version,
         bytes32 leaf,
-        bytes32[] calldata proof
+        bytes32[] calldata siblings,
+        bool[] calldata isLeft
     ) external view returns (bool) {
         bytes32 root = _roots[businessDate][version].root;
         if (root == bytes32(0)) revert RootNotFound(businessDate, version);
-        return MerkleProof.verifyCalldata(proof, root, leaf);
+        if (siblings.length != isLeft.length) return false;
+        bytes32 current = leaf;
+        for (uint256 i = 0; i < siblings.length; i++) {
+            current = isLeft[i]
+                ? _orderedParentHash(current, siblings[i])
+                : _orderedParentHash(siblings[i], current);
+        }
+        return current == root;
+    }
+
+    /**
+     * @dev Ordered parent hash with the .NET parent domain separator 0x01:
+     *      sha256(0x01 || left || right). Non-commutative by design; the
+     *      left/right orientation must come from the proof, never sorting.
+     */
+    function _orderedParentHash(bytes32 left, bytes32 right) internal pure returns (bytes32) {
+        return sha256(abi.encodePacked(bytes1(0x01), left, right));
     }
 
     /**

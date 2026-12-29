@@ -1,31 +1,33 @@
-const { sealSnapshot, decryptBackup, encryptedBackupHash, validateEnvelope } = require("./backup");
-const { canonicalJson, manifestHash } = require("./manifest");
-const { assertManifest, assertDataShape, assertManifestMatchesData, computeSnapshotId } = require("./snapshot");
-const { normalizeRecord, leafKey } = require("./normalize");
-const { storeSnapshot, MANIFEST_FILE, BACKUP_FILE } = require("./storage");
+const { verifyArtifactIntegrity } = require("./snapshot");
+const { createManifest, manifestHash } = require("./manifest");
+const { storeSnapshot } = require("./storage");
+const { parseDotnetEnvelope, verifyContentHash, contentHashOf } = require("./backup");
 
 /**
- * Publish workflow (Phase 1).
+ * Publish workflow (.NET-aligned protocol).
  *
  * Order of operations is strict:
- *   1. Build snapshot, compress and encrypt backup, build manifest. If a
- *      verified backup for the same snapshotId already exists in the first
- *      destination, that exact backup is reused (idempotent resume).
- *   2. Store manifest + encrypted backup in every destination (at least two
- *      independent destinations plus one immutable copy).
- *   3. Read every stored copy back and verify manifest hash and ciphertext hash.
- *   4. Only then publish the root and manifestHash on-chain.
+ *   1. Validate the .NET artifact (Finalized + full integrity re-verification:
+ *      canonical hashes, salt bindings, leaf hashes, root, every proof).
+ *   2. Optionally bind the .NET encrypted backup envelope (verify content
+ *      hash + snapshot identity). This pipeline NEVER creates plaintext
+ *      backups; backups are created and owned by .NET Phase 5. Only the
+ *      envelope ciphertext copy is stored here, when provided.
+ *   3. Build the public manifest (binds artifact GUID, businessDate, version,
+ *      root, recordCount, contentHash) and manifestHash = SHA-256 of its
+ *      canonical JSON.
+ *   4. Store manifest (+ envelope copy) in every destination, read every copy
+ *      back and verify bytes/hashes.
+ *   5. Only then publish root + manifestHash on-chain.
  *
  * Failure handling:
- * - Any failure before step 4 stops the workflow; nothing is published.
- * - A failed, timed-out or duplicated transaction never deletes a backup copy.
- * - Retries re-read chain state first. If the earlier attempt was mined, the
+ * - Any failure before step 5 stops the workflow; nothing is published.
+ * - A failed, timed-out or duplicated transaction never deletes stored copies.
+ * - Retries re-read chain state first; if the earlier attempt landed, the
  *   workflow returns "already-published" instead of sending again.
- * - Re-running after a failure reuses the stored backup for the same
- *   snapshotId, so salts and root do not change and write-once copies keep
- *   working.
- * - If the version is already published with different content, the workflow
- *   stops with a conflict error. The snapshotId is (businessDate, version).
+ * - Re-storing identical content is idempotent; different content for the
+ *   same snapshot is refused (never overwritten).
+ * - The same version published with different content is a conflict.
  */
 
 function sleep(ms) {
@@ -35,12 +37,15 @@ function sleep(ms) {
 function withTimeout(promise, ms) {
   if (!ms || ms <= 0) return promise;
   let timer;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("transaction wait timed out")), ms);
-    })
-  ]).finally(() => clearTimeout(timer));
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("transaction wait timed out")), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function plainHex(value) {
+  const s = String(value);
+  return (s.startsWith("0x") || s.startsWith("0X") ? s.slice(2) : s).toLowerCase();
 }
 
 function recordMatches(record, manifest, expectedManifestHash) {
@@ -49,8 +54,8 @@ function recordMatches(record, manifest, expectedManifestHash) {
   const mHash = record.manifestHash ?? record[1];
   const count = record.recordCount ?? record[2];
   return (
-    String(root).toLowerCase() === manifest.merkleRoot.toLowerCase() &&
-    String(mHash).toLowerCase() === expectedManifestHash.toLowerCase() &&
+    plainHex(root) === plainHex(manifest.merkleRoot) &&
+    plainHex(mHash) === plainHex(expectedManifestHash) &&
     String(count) === String(manifest.recordCount)
   );
 }
@@ -64,107 +69,11 @@ async function chainState(registry, manifest, expectedManifestHash) {
   return recordMatches(existing, manifest, expectedManifestHash) ? "published" : "conflict";
 }
 
-function normalizedKeyFields(rec, businessDate) {
-  const n = normalizeRecord(rec, businessDate);
-  return {
-    key: leafKey(n),
-    fields: [n.customerId, n.securitiesCode, n.warehouseCode, n.assetQuantity.toString(), n.assetUnit, n.debtAmountRial.toString(), n.businessDate]
-  };
-}
-
-function inputRecordsMatchData(data, records, businessDate) {
-  if (!Array.isArray(records) || records.length !== data.records.length) return false;
-  const map = new Map();
-  for (const rec of records) {
-    const n = normalizedKeyFields(rec, businessDate);
-    if (map.has(n.key)) return false;
-    map.set(n.key, n.fields.join("|"));
-  }
-  for (const rec of data.records) {
-    const n = normalizedKeyFields(rec, businessDate);
-    if (!map.has(n.key) || map.get(n.key) !== n.fields.join("|")) return false;
-    map.delete(n.key);
-  }
-  return map.size === 0;
-}
-
-/**
- * Loads and verifies an already stored backup for snapshotId from the first
- * destination. Returns null when no backup exists. Throws when a stored
- * backup exists but is invalid or does not match the requested records.
- */
-async function loadExistingBackup({ destinations, snapshotId, keyHex, records, businessDate, version }) {
-  if (!Array.isArray(destinations) || destinations.length === 0) return null;
-  const first = destinations.find((d) => typeof d.get === "function");
-  if (!first) return null;
-
-  let copy;
-  try {
-    copy = first.get(snapshotId);
-  } catch (e) {
-    if (/missing/i.test(e.message)) return null;
-    throw e;
-  }
-  const manifestRaw = copy[MANIFEST_FILE];
-  const backupRaw = copy[BACKUP_FILE];
-  const mBytes = Buffer.isBuffer(manifestRaw) ? manifestRaw : Buffer.from(String(manifestRaw || ""), "utf8");
-  const bBytes = Buffer.isBuffer(backupRaw) ? backupRaw : Buffer.from(String(backupRaw || ""), "utf8");
-  if (mBytes.length === 0 || bBytes.length === 0) throw new Error(`stored backup for ${snapshotId} is incomplete`);
-
-  let manifest;
-  try {
-    manifest = JSON.parse(mBytes.toString("utf8"));
-  } catch (e) {
-    throw new Error(`stored manifest for ${snapshotId} is not valid JSON`);
-  }
-  assertManifest(manifest);
-  if (manifest.snapshotId.toLowerCase() !== String(snapshotId).toLowerCase()) {
-    throw new Error("stored manifest snapshotId does not match the requested snapshot");
-  }
-  if (manifest.businessDate !== businessDate || manifest.version !== version) {
-    throw new Error("stored manifest businessDate/version does not match the requested snapshot");
-  }
-
-  const envelope = validateEnvelope(bBytes.toString("utf8")).envelope;
-  if (encryptedBackupHash(envelope).toLowerCase() !== manifest.encryptedBackupHash.toLowerCase()) {
-    throw new Error("stored encrypted backup hash does not match stored manifest");
-  }
-
-  let data;
-  try {
-    data = decryptBackup(envelope, keyHex);
-  } catch (e) {
-    throw new Error(`stored backup cannot be decrypted with the provided key: ${e.message}`);
-  }
-  assertDataShape(data);
-  assertManifestMatchesData(manifest, data);
-  if (!inputRecordsMatchData(data, records, businessDate)) {
-    throw new Error(`input records do not match the existing backup for snapshot ${snapshotId}; refusing to overwrite`);
-  }
-
-  const sealed = {
-    snapshotId: manifest.snapshotId,
-    root: manifest.merkleRoot,
-    createdAt: manifest.createdAt,
-    data,
-    manifest,
-    manifestHash: manifestHash(manifest),
-    manifestBytes: Buffer.from(canonicalJson(manifest), "utf8"),
-    envelope,
-    envelopeBytes: Buffer.from(canonicalJson(envelope), "utf8"),
-    encryptedBackupHash: manifest.encryptedBackupHash
-  };
-  return sealed;
-}
-
 async function publishSnapshot({
+  artifact,
   businessDate,
   version,
-  records,
-  createdAt,
-  saltFn,
-  keyHex,
-  iv,
+  envelope,
   destinations,
   immutableDestination,
   registry,
@@ -176,51 +85,87 @@ async function publishSnapshot({
   if (!registry || typeof registry.publishRoot !== "function") {
     throw new Error("registry contract is required");
   }
-  const maxAttempts = Number.isInteger(retries) && retries > 0 ? retries : 1;
-
-  // Steps 1-3: backup first. Nothing below touches the chain until this passes.
-  // Resume an existing verified backup for the same snapshotId when present.
-  const snapshotId = computeSnapshotId(businessDate, version);
-  let sealed = await loadExistingBackup({ destinations, snapshotId, keyHex, records, businessDate, version });
-  const resumed = Boolean(sealed);
-  if (!sealed) {
-    sealed = sealSnapshot({ businessDate, version, records, createdAt, saltFn, keyHex, iv });
+  if (!artifact) throw new Error("artifact is required");
+  if (artifact.state !== "Finalized") {
+    throw new Error(`only Finalized artifacts can be published (state: ${artifact.state})`);
+  }
+  if (artifact.businessDay !== businessDate) {
+    throw new Error(`artifact businessDay ${artifact.businessDay} does not match publication businessDate ${businessDate}`);
   }
 
+  // Step 1: full integrity re-verification of the .NET artifact.
+  const integrity = verifyArtifactIntegrity(artifact);
+  if (!integrity.valid) {
+    throw new Error(`artifact failed integrity verification: ${integrity.error}`);
+  }
+  const root = plainHex(integrity.computedRoot);
+  if (root !== plainHex(artifact.rootHash)) {
+    throw new Error("artifact rootHash does not match the recomputed root");
+  }
+
+  // Step 2: optional .NET encrypted backup binding (ciphertext copy only).
+  let contentHash;
+  let envelopeBytes = null;
+  if (envelope !== undefined && envelope !== null) {
+    const parsed = parseDotnetEnvelope(envelope);
+    if (parsed.snapshotId.toLowerCase() !== String(artifact.snapshotId).toLowerCase()) {
+      throw new Error("envelope SnapshotId does not match the artifact");
+    }
+    if (!verifyContentHash(parsed)) {
+      throw new Error("envelope content hash mismatch; the backup is corrupted");
+    }
+    contentHash = contentHashOf(parsed);
+    envelopeBytes = Buffer.isBuffer(envelope)
+      ? envelope
+      : Buffer.from(typeof envelope === "string" ? envelope : JSON.stringify(envelope), "utf8");
+  }
+
+  // Step 3: public manifest + SHA-256 manifest hash.
+  const manifest = createManifest({
+    dotnetSnapshotId: artifact.snapshotId,
+    businessDate,
+    version,
+    recordCount: artifact.recordCount,
+    merkleRoot: root,
+    contentHash,
+    encodingVersion: artifact.encodingVersion,
+    createdAt: artifact.createdAtUtc
+  });
+  const mHash = manifestHash(manifest);
+
+  // Step 4: store + readback verification BEFORE any chain transaction.
   const storageResult = storeSnapshot({
     destinations,
     immutableDestination,
-    snapshotId: sealed.snapshotId,
-    manifest: sealed.manifest,
-    manifestHash: sealed.manifestHash,
-    envelopeBytes: sealed.envelopeBytes
+    snapshotId: artifact.snapshotId,
+    manifest,
+    manifestHash: mHash,
+    envelopeBytes
   });
 
   const base = {
-    snapshotId: sealed.snapshotId,
-    businessDate: sealed.manifest.businessDate,
-    version: sealed.manifest.version,
-    root: sealed.root,
-    manifestHash: sealed.manifestHash,
-    encryptedBackupHash: sealed.encryptedBackupHash,
-    recordCount: sealed.manifest.recordCount,
-    manifest: sealed.manifest,
-    data: sealed.data,
-    envelope: sealed.envelope,
-    envelopeBytes: sealed.envelopeBytes,
-    resumed,
+    snapshotId: artifact.snapshotId,
+    businessDate: manifest.businessDate,
+    version: manifest.version,
+    root,
+    manifestHash: mHash,
+    contentHash,
+    recordCount: manifest.recordCount,
+    manifest,
+    resumed: false,
     stored: storageResult.stored,
     verified: storageResult.verified
   };
 
-  // Step 4: publish with idempotency and safe retry.
+  // Step 5: publish with idempotency and safe retry.
+  const maxAttempts = Number.isInteger(retries) && retries > 0 ? retries : 1;
   const contract = signer ? registry.connect(signer) : registry;
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let state;
     try {
-      state = await chainState(registry, sealed.manifest, sealed.manifestHash);
+      state = await chainState(registry, manifest, mHash);
     } catch (e) {
       lastError = e;
       if (attempt < maxAttempts) {
@@ -232,53 +177,46 @@ async function publishSnapshot({
 
     if (state === "published") {
       return {
+        ...base,
         status: attempt === 1 ? "already-published" : "published",
         txHash: null,
         recovered: attempt > 1,
-        attempts: attempt,
-        ...base
+        attempts: attempt
       };
     }
     if (state === "conflict") {
       throw new Error(
-        `snapshot already published for date ${businessDate} version ${version} with different content; backups are preserved`
+        `snapshot already published for date ${businessDate} version ${version} with different content; stored copies are preserved`
       );
     }
     if (state === "gap") {
-      throw new Error(`version ${version} is not latestVersion + 1 for date ${businessDate}; backups are preserved`);
+      throw new Error(`version ${version} is not latestVersion + 1 for date ${businessDate}; stored copies are preserved`);
     }
 
     let txHash = null;
     try {
       const tx = await contract.publishRoot(
-        sealed.manifest.businessDate,
-        sealed.manifest.version,
-        sealed.manifest.merkleRoot,
-        sealed.manifestHash,
-        sealed.manifest.recordCount
+        manifest.businessDate,
+        manifest.version,
+        "0x" + root,
+        "0x" + mHash,
+        manifest.recordCount
       );
       txHash = tx.hash;
       const receipt = await withTimeout(tx.wait(), txTimeoutMs);
       if (receipt && receipt.status === 0) throw new Error("transaction reverted");
-      return { status: "published", txHash, receipt, attempts: attempt, ...base };
+      return { ...base, status: "published", txHash, receipt, attempts: attempt };
     } catch (e) {
       lastError = e;
       // The transaction may have landed even if wait() failed or timed out.
       try {
-        const after = await chainState(registry, sealed.manifest, sealed.manifestHash);
+        const after = await chainState(registry, manifest, mHash);
         if (after === "published") {
-          return {
-            status: "published",
-            txHash,
-            recovered: true,
-            attempts: attempt,
-            warning: e.message,
-            ...base
-          };
+          return { ...base, status: "published", txHash, recovered: true, attempts: attempt, warning: e.message };
         }
         if (after === "conflict") {
           throw new Error(
-            `snapshot already published for date ${businessDate} version ${version} with different content; backups are preserved`
+            `snapshot already published for date ${businessDate} version ${version} with different content; stored copies are preserved`
           );
         }
       } catch (checkError) {
@@ -290,7 +228,7 @@ async function publishSnapshot({
   }
 
   throw new Error(
-    `publish failed after ${maxAttempts} attempt(s); backups are preserved in ${storageResult.verified.length} destination(s): ${
+    `publish failed after ${maxAttempts} attempt(s); stored copies are preserved in ${storageResult.verified.length} destination(s): ${
       lastError ? lastError.message : "unknown error"
     }`
   );
@@ -299,7 +237,5 @@ async function publishSnapshot({
 module.exports = {
   publishSnapshot,
   recordMatches,
-  chainState,
-  loadExistingBackup,
-  inputRecordsMatchData
+  chainState
 };

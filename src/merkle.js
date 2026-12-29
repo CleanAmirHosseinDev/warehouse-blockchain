@@ -1,216 +1,171 @@
-const { ethers } = require("ethers");
-const { keccak_256 } = require("@noble/hashes/sha3");
-const { LEAF_TYPES } = require("./normalize");
-
 /**
- * Merkle tree with the OpenZeppelin StandardMerkleTree "standard-v1" format.
+ * Ordered SHA-256 Merkle tree — mirrors the authoritative .NET implementation
+ * (warehouse-management-server, Reporting.App):
+ *   Services/SnapshotHasher.cs
+ *   Services/SnapshotMerkleTree.cs
  *
- * Leaf:  leaf = keccak256(keccak256(abi.encode(types, values)))
- * Node:  parent = keccak256(min(a,b) || max(a,b))
- * Layout: leaves sorted by leaf hash ascending, placed in a binary heap
- *         exactly like @openzeppelin/merkle-tree's StandardMerkleTree.
+ * Protocol (exact):
+ *   leaf   = SHA256(0x00 || salt[32] || canonicalRecord)
+ *   parent = SHA256(0x01 || left[32] || right[32])   — ORDERED, non-commutative
+ *   Odd levels duplicate the final node as its own right sibling.
+ *   Root: empty leaf set -> 32 zero bytes; single leaf -> the leaf itself;
+ *         otherwise top-of-levels[0].
+ *   Proof: bottom-up steps { hash: siblingHex (lowercase), isLeft } where
+ *          isLeft = true means the computed node is the LEFT child:
+ *            isLeft=true  -> current = parentHash(current, sibling)
+ *            isLeft=false -> current = parentHash(sibling, current)
  *
- * This module is byte-compatible with @openzeppelin/merkle-tree and with
- * OpenZeppelin's Solidity MerkleProof library (proven in test/merkle.test.js
- * and test/leafInterop.test.js). It uses @noble/hashes keccak and a direct
- * ABI encoder for the fixed leaf schema so million-leaf trees stay practical.
+ * Keccak is NOT used anywhere. Sibling hashes are NEVER sorted. Hashes are raw
+ * 32-byte buffers internally; lowercase hex only at boundaries.
  */
 
-const abiCoder = ethers.AbiCoder.defaultAbiCoder();
+const { createHash } = require("crypto");
 
-function keccak(buf) {
-  return Buffer.from(keccak_256(buf));
+const HASH_SIZE_IN_BYTES = 32;
+const SALT_SIZE_IN_BYTES = 32;
+const LEAF_DOMAIN_SEPARATOR = 0x00;
+const PARENT_DOMAIN_SEPARATOR = 0x01;
+const EMPTY_ROOT = Buffer.alloc(HASH_SIZE_IN_BYTES); // 32 zero bytes
+
+function sha256(...buffers) {
+  const hash = createHash("sha256");
+  for (const buffer of buffers) hash.update(buffer);
+  return hash.digest();
 }
 
-function toBuffer(value, name = "hash") {
-  if (Buffer.isBuffer(value)) {
-    if (value.length !== 32) throw new Error(`${name} must be 32 bytes`);
-    return value;
+/** Lowercase hex, no 0x prefix (mirrors SnapshotHasher.ToHex). */
+function toHex(buffer) {
+  if (!Buffer.isBuffer(buffer)) throw new Error("toHex requires a Buffer");
+  return buffer.toString("hex");
+}
+
+/** Accepts optional 0x prefix and either hex case; validates length/charset. */
+function fromHex(hex, name = "hex") {
+  if (typeof hex !== "string") throw new Error(`${name} must be a hex string`);
+  const plain = hex.startsWith("0x") || hex.startsWith("0X") ? hex.slice(2) : hex;
+  if (plain.length === 0 || plain.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(plain)) {
+    throw new Error(`${name} is not valid hex`);
   }
-  if (typeof value === "string" && ethers.isHexString(value, 32)) {
-    return Buffer.from(ethers.getBytes(value));
+  return Buffer.from(plain, "hex");
+}
+
+function assertHash(buffer, name) {
+  if (!Buffer.isBuffer(buffer) || buffer.length !== HASH_SIZE_IN_BYTES) {
+    throw new Error(`${name} must be a ${HASH_SIZE_IN_BYTES}-byte buffer`);
   }
-  throw new Error(`${name} must be a 32-byte hex string or Buffer`);
 }
 
-function toHex(buf) {
-  return "0x" + buf.toString("hex");
-}
-
-function encodeUint(value, name, max) {
-  let n;
-  if (typeof value === "bigint") n = value;
-  else if (typeof value === "number" && Number.isInteger(value)) n = BigInt(value);
-  else if (typeof value === "string" && /^[0-9]+$/.test(value)) n = BigInt(value);
-  else throw new Error(`${name} must be an integer`);
-  if (n < 0n || n > max) throw new Error(`${name} is out of range`);
-  const out = Buffer.alloc(32);
-  for (let i = 31; i >= 0; i--) {
-    out[i] = Number(n & 0xffn);
-    n >>= 8n;
+function leafHash(salt, canonical) {
+  if (!Buffer.isBuffer(salt) || salt.length !== SALT_SIZE_IN_BYTES) {
+    throw new Error(`salt must be ${SALT_SIZE_IN_BYTES} bytes`);
   }
-  return out;
+  if (!Buffer.isBuffer(canonical)) throw new Error("canonical record must be a Buffer");
+  return sha256(Buffer.from([LEAF_DOMAIN_SEPARATOR]), salt, canonical);
 }
 
-function isLeafTypes(types) {
-  return (
-    Array.isArray(types) &&
-    types.length === LEAF_TYPES.length &&
-    types.every((t, i) => t === LEAF_TYPES[i])
-  );
+function parentHash(left, right) {
+  assertHash(left, "left hash");
+  assertHash(right, "right hash");
+  return sha256(Buffer.from([PARENT_DOMAIN_SEPARATOR]), left, right);
 }
 
 /**
- * Direct ABI encoder for the V3 leaf schema:
- * (bytes32, bytes32, string, string, string, uint256, string, uint256, uint32)
- * Equivalent to AbiCoder.encode(LEAF_TYPES, values).
+ * Builds tree levels bottom-up. When a level has an odd number of nodes the
+ * final node is duplicated as its own right sibling (never skipped).
  */
-function encodeLeafValues(values) {
-  if (!Array.isArray(values) || values.length !== LEAF_TYPES.length) {
-    throw new Error("leaf values must match leaf types length");
-  }
-  const MAX_UINT256 = (1n << 256n) - 1n;
-  const MAX_UINT32 = 0xffffffffn;
-
-  const domain = toBuffer(values[0], "leafDomain");
-  const salt = toBuffer(values[1], "salt");
-  const strings = [values[2], values[3], values[4], values[6]];
-  for (const s of strings) if (typeof s !== "string") throw new Error("string leaf fields must be strings");
-
-  const head = new Array(9);
-  head[0] = domain;
-  head[1] = salt;
-  head[5] = encodeUint(values[5], "assetQuantity", MAX_UINT256);
-  head[7] = encodeUint(values[7], "debtAmountRial", MAX_UINT256);
-  head[8] = encodeUint(values[8], "businessDate", MAX_UINT32);
-
-  const dynamicIndexes = [2, 3, 4, 6];
-  const dynamicParts = [];
-  let offset = 9 * 32;
-  for (let k = 0; k < 4; k++) {
-    const bytes = Buffer.from(strings[k], "utf8");
-    const padded = Math.ceil(bytes.length / 32) * 32;
-    head[dynamicIndexes[k]] = encodeUint(BigInt(offset), "offset", MAX_UINT256);
-
-    const part = Buffer.alloc(32 + padded);
-    Buffer.from(encodeUint(BigInt(bytes.length), "length", MAX_UINT256)).copy(part, 0);
-    bytes.copy(part, 32);
-    dynamicParts.push(part);
-    offset += 32 + padded;
-  }
-
-  return Buffer.concat([...head, ...dynamicParts]);
-}
-
-/** OpenZeppelin standard-v1 leaf hash, returned as a 32-byte Buffer. */
-function computeLeafHash(values, types = LEAF_TYPES) {
-  if (!Array.isArray(values) || values.length !== types.length) {
-    throw new Error("leaf values must match leaf types length");
-  }
-  let encoded;
-  if (isLeafTypes(types)) {
-    encoded = encodeLeafValues(values);
-  } else {
-    encoded = Buffer.from(ethers.getBytes(abiCoder.encode(types, values)));
-  }
-  const inner = keccak(encoded);
-  return keccak(inner);
-}
-
-/** Commutative node hash: keccak256(sorted pair). */
-function hashPair(a, b) {
-  const left = toBuffer(a, "left");
-  const right = toBuffer(b, "right");
-  const first = Buffer.compare(left, right) <= 0 ? left : right;
-  const second = first === left ? right : left;
-  return keccak(Buffer.concat([first, second]));
-}
-
-/**
- * Builds a StandardMerkleTree-compatible tree from leaf hashes.
- * Returns { root, leafCount, nodes, sortedLeaves } with Buffer nodes.
- */
-function buildTree(leafHashes) {
+function buildLevels(leafHashes) {
   if (!Array.isArray(leafHashes)) throw new Error("leafHashes must be an array");
-  const n = leafHashes.length;
-  if (n === 0) throw new Error("cannot build a tree with zero leaves");
-
-  const leaves = new Array(n);
-  for (let i = 0; i < n; i++) leaves[i] = toBuffer(leafHashes[i], `leaf[${i}]`);
-
-  const sorted = leaves.slice().sort(Buffer.compare);
-  for (let i = 1; i < n; i++) {
-    if (Buffer.compare(sorted[i - 1], sorted[i]) === 0) {
-      throw new Error("duplicate leaf hash in tree");
+  for (const leaf of leafHashes) assertHash(leaf, "leaf hash");
+  const levels = [leafHashes.slice()];
+  while (levels[levels.length - 1].length > 1) {
+    const current = levels[levels.length - 1];
+    const next = [];
+    for (let i = 0; i < current.length; i += 2) {
+      const left = current[i];
+      const right = i + 1 < current.length ? current[i + 1] : current[i];
+      next.push(parentHash(left, right));
     }
+    levels.push(next);
   }
-
-  // Same heap layout as OpenZeppelin StandardMerkleTree:
-  // tree[2n-2-i] = sorted[i], internal nodes at indices n-2 .. 0.
-  const nodes = new Array(2 * n - 1);
-  for (let i = 0; i < n; i++) nodes[2 * n - 2 - i] = sorted[i];
-  for (let i = n - 2; i >= 0; i--) nodes[i] = hashPair(nodes[2 * i + 1], nodes[2 * i + 2]);
-
-  return { root: toHex(nodes[0]), leafCount: n, nodes, sortedLeaves: sorted };
+  return levels;
 }
 
-/** Finds the sorted leaf index by binary search; returns -1 if absent. */
-function findLeafIndex(sortedLeaves, leafHash) {
-  const target = toBuffer(leafHash, "leafHash");
-  let low = 0;
-  let high = sortedLeaves.length - 1;
-  while (low <= high) {
-    const mid = (low + high) >> 1;
-    const cmp = Buffer.compare(sortedLeaves[mid], target);
-    if (cmp === 0) return mid;
-    if (cmp < 0) low = mid + 1;
-    else high = mid - 1;
-  }
-  return -1;
+function buildRoot(leafHashes) {
+  if (!Array.isArray(leafHashes)) throw new Error("leafHashes must be an array");
+  if (leafHashes.length === 0) return Buffer.from(EMPTY_ROOT);
+  if (leafHashes.length === 1) return leafHashes[0];
+  const levels = buildLevels(leafHashes);
+  return levels[levels.length - 1][0];
 }
 
-/** Returns the Merkle proof (sibling hashes, hex) for a leaf in the tree. */
-function getProof(tree, leafHash) {
-  const leafIndex = findLeafIndex(tree.sortedLeaves, leafHash);
-  if (leafIndex === -1) throw new Error("leaf is not in the tree");
-
-  const n = tree.leafCount;
-  let index = 2 * n - 2 - leafIndex;
-  const proof = [];
-  while (index > 0) {
-    const sibling = index % 2 === 1 ? index + 1 : index - 1;
-    if (sibling >= tree.nodes.length) throw new Error("invalid tree layout");
-    proof.push(toHex(tree.nodes[sibling]));
-    index = (index - 1) >> 1;
+/**
+ * Generates the proof for leafIndex: bottom-up steps
+ * { hash: siblingHex (lowercase), isLeft }. For the duplicated odd-tail node
+ * the sibling is the node itself and isLeft is true.
+ */
+function generateProof(levels, leafIndex) {
+  if (!Array.isArray(levels) || levels.length === 0) throw new Error("levels must be a non-empty array");
+  if (!Number.isInteger(leafIndex) || leafIndex < 0 || leafIndex >= levels[0].length) {
+    throw new RangeError(`leafIndex ${leafIndex} is out of range`);
   }
-  return proof;
+  const steps = [];
+  let index = leafIndex;
+  for (let level = 0; level < levels.length - 1; level++) {
+    const current = levels[level];
+    const isLeft = index % 2 === 0;
+    const siblingIndex = isLeft ? index + 1 : index - 1;
+    const sibling = siblingIndex < current.length ? current[siblingIndex] : current[index];
+    steps.push({ hash: toHex(sibling), isLeft });
+    index = Math.floor(index / 2);
+  }
+  return steps;
 }
 
-/** Recomputes the root from a leaf hash and proof. */
-function processProof(leafHash, proof) {
-  if (!Array.isArray(proof)) throw new Error("proof must be an array");
-  let computed = toBuffer(leafHash, "leafHash");
-  for (let i = 0; i < proof.length; i++) {
-    computed = hashPair(computed, proof[i]);
+/**
+ * Verifies a proof against an expected root by recomputing upward.
+ * Steps are processed in the exact bottom-up order; siblings are never sorted.
+ */
+function verifyProof(leafHashBuffer, steps, expectedRoot) {
+  if (!Buffer.isBuffer(leafHashBuffer)) throw new Error("leafHash must be a Buffer");
+  if (!Array.isArray(steps)) throw new Error("steps must be an array");
+  assertHash(expectedRoot, "expected root");
+  let current = leafHashBuffer;
+  for (const step of steps) {
+    if (!step || typeof step.hash !== "string" || typeof step.isLeft !== "boolean") {
+      throw new Error("each proof step must be { hash: hex, isLeft: boolean }");
+    }
+    const sibling = fromHex(step.hash, "proof sibling");
+    assertHash(sibling, "proof sibling");
+    current = step.isLeft ? parentHash(current, sibling) : parentHash(sibling, current);
   }
-  return toHex(computed);
+  return current.equals(expectedRoot);
 }
 
-/** Verifies a leaf hash against a root and proof. */
-function verifyProof(root, leafHash, proof) {
-  const rootBuf = toBuffer(root, "root");
-  const computed = processProof(leafHash, proof);
-  return Buffer.compare(rootBuf, toBuffer(computed, "computed")) === 0;
+/** Builds the tree from leaf hashes (empty trees are allowed, mirroring .NET). */
+function buildTree(leafHashes) {
+  const root = buildRoot(leafHashes);
+  return {
+    root: toHex(root),
+    rootBuffer: root,
+    leafCount: Array.isArray(leafHashes) ? leafHashes.length : 0,
+    levels: leafHashes.length === 0 ? null : buildLevels(leafHashes)
+  };
 }
 
 module.exports = {
-  encodeLeafValues,
-  computeLeafHash,
-  hashPair,
-  buildTree,
-  findLeafIndex,
-  getProof,
-  processProof,
+  HASH_SIZE_IN_BYTES,
+  SALT_SIZE_IN_BYTES,
+  LEAF_DOMAIN_SEPARATOR,
+  PARENT_DOMAIN_SEPARATOR,
+  EMPTY_ROOT,
+  sha256,
+  toHex,
+  fromHex,
+  leafHash,
+  parentHash,
+  buildLevels,
+  buildRoot,
+  generateProof,
   verifyProof,
-  toHex
+  buildTree
 };

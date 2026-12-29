@@ -1,205 +1,195 @@
-const { ethers } = require("ethers");
-const {
-  assertBusinessDate,
-  assertVersion,
-  assertSalt,
-  normalizeRecord,
-  normalizeCustomerId,
-  normalizeCode,
-  leafKey,
-  leafValues
-} = require("./normalize");
-const { computeLeafHash, getProof, verifyProof } = require("./merkle");
-const { manifestHash } = require("./manifest");
-const { PROOF_SCHEMA, rebuildFromData, assertManifest } = require("./snapshot");
-
 /**
- * Proof creation and verification.
+ * Proof creation and verification — .NET-aligned ordered SHA-256 protocol.
  *
  * A proof bundle carries exactly ONE leaf (record + its salt), the leaf hash,
- * the Merkle proof (sibling hashes), root, businessDate, version, snapshotId
- * and count. It never carries the full backup, the manifest records or other
- * leaves.
+ * the ordered Merkle proof steps [{ hash, isLeft }], the root, businessDate,
+ * the .NET artifact identity (GUID), recordCount and recordIndex. It never
+ * carries the full artifact, the manifest records or other leaves.
  *
- * Input to createProof is the decrypted snapshot data (records + salts).
- * verifyBundle accepts the public manifest (metadata only) for binding checks.
+ * isLeft semantics (mirrors .NET SnapshotMerkleTree.VerifyProof):
+ *   isLeft=true  -> current = parentHash(current, sibling)   (0x01 prefix)
+ *   isLeft=false -> current = parentHash(sibling, current)
+ * Sibling hashes are NEVER sorted; steps are processed bottom-up in order.
+ *
+ * All hashes are plain lowercase 64-char hex internally; ethers byte32
+ * conversion ("0x" prefix) happens only at the contract-call boundary.
  */
 
-function createProof(data, args) {
-  if (args === null || typeof args !== "object") throw new Error("createProof needs customerId, securitiesCode and warehouseCode");
-  const { customerId: rawCustomerId, securitiesCode, warehouseCode } = args;
-  const { tree, normalized, leafHashes } = rebuildFromData(data);
-  const customerId = normalizeCustomerId(rawCustomerId);
-  const secCode = normalizeCode(securitiesCode, "securitiesCode");
-  const whCode = normalizeCode(warehouseCode, "warehouseCode");
-  const targetKey = leafKey({
-    customerId,
-    securitiesCode: secCode,
-    warehouseCode: whCode,
-    businessDate: data.businessDate
-  });
+const { createHash } = require("crypto");
+const { normalizeRecord, recordFields, canonicalBytes, isHex32 } = require("./normalize");
+const { leafHash, fromHex, toHex, verifyProof } = require("./merkle");
+const { manifestHash, assertManifest, assertBusinessDate } = require("./manifest");
 
-  let index = -1;
-  for (let i = 0; i < normalized.length; i++) {
-    if (leafKey(normalized[i]) === targetKey) {
-      index = i;
-      break;
-    }
-  }
-  if (index === -1) throw new Error("record is not in this snapshot");
+const PROOF_SCHEMA = "warehouse-dotnet-proof-v1";
 
-  const rec = normalized[index];
-  const leafHash = "0x" + leafHashes[index].toString("hex");
-  const proof = getProof(tree, leafHashes[index]);
-
-  return {
-    schema: PROOF_SCHEMA,
-    snapshotId: data.snapshotId,
-    businessDate: data.businessDate,
-    version: data.version,
-    root: data.merkleRoot,
-    recordCount: data.recordCount,
-    leaf: {
-      customerId: rec.customerId,
-      securitiesCode: rec.securitiesCode,
-      warehouseCode: rec.warehouseCode,
-      assetQuantity: rec.assetQuantity.toString(),
-      assetUnit: rec.assetUnit,
-      debtAmountRial: rec.debtAmountRial.toString(),
-      businessDate: rec.businessDate,
-      salt: rec.salt
-    },
-    leafHash,
-    proof
-  };
+function toBytes32(plainHex) {
+  return "0x" + plainHex;
 }
 
-function isHex32(value) {
-  return ethers.isHexString(value, 32);
+function plainHex(value) {
+  const s = String(value);
+  return (s.startsWith("0x") || s.startsWith("0X") ? s.slice(2) : s).toLowerCase();
 }
 
 /**
- * Verifies a proof bundle locally.
- * Options:
- *   expectedRoot         - root to compare with (e.g. read from chain or manifest)
- *   manifest             - public manifest to cross-check root/date/version/count/snapshotId
- *   expectedManifestHash - on-chain manifestHash; requires manifest
- * Returns { valid, ... , checks } without throwing for a valid-shaped bundle
- * whose proof or bindings fail.
+ * Creates a single-leaf proof bundle from a Finalized .NET artifact document.
+ * Fails loudly if the stored canonicalHash, leafHash or proof do not match
+ * recomputation — a proof is never emitted from an inconsistent artifact.
+ */
+function createProof(artifact, recordIndex, { version } = {}) {
+  if (!artifact || artifact.state !== "Finalized") throw new Error("proofs require a Finalized artifact");
+  if (!Array.isArray(artifact.records)) throw new Error("artifact.records must be an array");
+  if (!Number.isInteger(recordIndex) || recordIndex < 0 || recordIndex >= artifact.records.length) {
+    throw new RangeError(`recordIndex ${recordIndex} is out of range`);
+  }
+  const stored = artifact.records[recordIndex];
+  if (stored.recordIndex !== recordIndex) {
+    throw new Error(`record at index ${recordIndex} has recordIndex ${stored.recordIndex}`);
+  }
+
+  const rec = normalizeRecord(recordFields(stored), `proof record ${recordIndex}`);
+  const canonical = canonicalBytes(rec);
+  const computedCanonicalHash = toHex(createHash("sha256").update(canonical).digest());
+  if (computedCanonicalHash !== plainHex(stored.canonicalHash)) {
+    throw new Error(`record ${recordIndex}: stored canonicalHash does not match recomputation`);
+  }
+  if (!isHex32(stored.salt)) throw new Error(`record ${recordIndex}: salt must be 32 bytes`);
+  const computedLeaf = toHex(leafHash(fromHex(stored.salt, "salt"), canonical));
+  if (computedLeaf !== plainHex(stored.leafHash)) {
+    throw new Error(`record ${recordIndex}: stored leafHash does not match recomputation from salt + canonical`);
+  }
+  const rootBuf = fromHex(artifact.rootHash, "rootHash");
+  const steps = stored.proof.map((s) => ({ hash: s.hash, isLeft: s.isLeft }));
+  if (!verifyProof(fromHex(computedLeaf, "leaf"), steps, rootBuf)) {
+    throw new Error(`record ${recordIndex}: stored proof does not verify against the artifact root`);
+  }
+
+  const bundle = {
+    schema: PROOF_SCHEMA,
+    dotnetSnapshotId: artifact.snapshotId,
+    businessDate: artifact.businessDay,
+    root: plainHex(artifact.rootHash),
+    recordCount: artifact.recordCount,
+    recordIndex,
+    leaf: recordFields(rec),
+    salt: plainHex(stored.salt),
+    leafHash: computedLeaf,
+    proof: steps.map((s) => ({ hash: plainHex(s.hash), isLeft: s.isLeft }))
+  };
+  if (version !== undefined) bundle.version = version;
+  return bundle;
+}
+
+/**
+ * Verifies a proof bundle locally. Never throws for a valid-shaped bundle
+ * whose leaf binding, proof or manifest bindings fail; reports each check
+ * independently.
  */
 function verifyBundle(bundle, options = {}) {
-  if (bundle === null || typeof bundle !== "object" || Array.isArray(bundle)) {
-    throw new Error("proof bundle must be an object");
-  }
-  if (bundle.schema !== PROOF_SCHEMA) throw new Error(`unsupported proof schema: ${bundle.schema}`);
-  assertBusinessDate(bundle.businessDate);
-  assertVersion(bundle.version);
-  if (!isHex32(bundle.root)) throw new Error("bundle root must be a 32-byte hex string");
-  if (!Number.isInteger(bundle.recordCount) || bundle.recordCount < 1) {
-    throw new Error("bundle recordCount must be a positive integer");
-  }
-  if (!Array.isArray(bundle.proof)) throw new Error("bundle proof must be an array");
-  for (const node of bundle.proof) {
-    if (!isHex32(node)) throw new Error("bundle proof nodes must be 32-byte hex strings");
-  }
-  const rawLeaf = bundle.leaf;
-  if (rawLeaf === null || typeof rawLeaf !== "object" || Array.isArray(rawLeaf)) {
-    throw new Error("bundle leaf must be an object");
-  }
-  if (rawLeaf.businessDate !== bundle.businessDate) {
-    throw new Error("bundle leaf businessDate does not match bundle businessDate");
-  }
-  assertSalt(rawLeaf.salt);
-
-  const rec = normalizeRecord(
-    {
-      customerId: rawLeaf.customerId,
-      securitiesCode: rawLeaf.securitiesCode,
-      warehouseCode: rawLeaf.warehouseCode,
-      assetQuantity: rawLeaf.assetQuantity,
-      assetUnit: rawLeaf.assetUnit,
-      debtAmountRial: rawLeaf.debtAmountRial
-    },
-    bundle.businessDate
-  );
-
-  const computedLeafHash = "0x" + computeLeafHash(leafValues(rec, rawLeaf.salt)).toString("hex");
-
-  const leafHashMatches = bundle.leafHash === undefined || bundle.leafHash === computedLeafHash;
-  const proofValid = verifyProof(bundle.root, computedLeafHash, bundle.proof);
-
   const checks = {
-    leafHashMatches,
-    proofValid,
+    leafHashMatches: false,
+    proofValid: false,
     expectedRootMatches: true,
     manifestMatches: true,
     manifestHashMatches: true
   };
-
-  if (options.expectedRoot !== undefined) {
-    if (!isHex32(options.expectedRoot)) throw new Error("expectedRoot must be a 32-byte hex string");
-    checks.expectedRootMatches = options.expectedRoot.toLowerCase() === bundle.root.toLowerCase();
-  }
-
-  if (options.manifest !== undefined) {
-    assertManifest(options.manifest);
-    const m = options.manifest;
-    checks.manifestMatches =
-      m.merkleRoot.toLowerCase() === bundle.root.toLowerCase() &&
-      m.businessDate === bundle.businessDate &&
-      m.version === bundle.version &&
-      m.recordCount === bundle.recordCount &&
-      (bundle.snapshotId === undefined || m.snapshotId.toLowerCase() === String(bundle.snapshotId).toLowerCase());
-  }
-
-  if (options.expectedManifestHash !== undefined) {
-    if (options.manifest === undefined) {
-      throw new Error("expectedManifestHash requires the plaintext manifest");
+  let computedLeafHash = null;
+  let error = null;
+  try {
+    if (bundle === null || typeof bundle !== "object") throw new Error("bundle must be an object");
+    if (bundle.schema !== PROOF_SCHEMA) throw new Error(`unsupported proof schema: ${bundle.schema}`);
+    assertBusinessDate(bundle.businessDate, "bundle.businessDate");
+    if (!Number.isInteger(bundle.recordCount) || bundle.recordCount < 1) {
+      throw new Error("bundle.recordCount must be a positive integer");
     }
-    if (!isHex32(options.expectedManifestHash)) throw new Error("expectedManifestHash must be a 32-byte hex string");
-    checks.manifestHashMatches = manifestHash(options.manifest).toLowerCase() === options.expectedManifestHash.toLowerCase();
+    if (typeof bundle.root !== "string" || !isHex32(bundle.root)) throw new Error("bundle.root must be 64 hex characters");
+    if (!isHex32(bundle.salt)) throw new Error("bundle.salt must be 32 bytes");
+    if (!Array.isArray(bundle.proof)) throw new Error("bundle.proof must be an array");
+    for (const step of bundle.proof) {
+      if (!step || typeof step.hash !== "string" || !isHex32(step.hash) || typeof step.isLeft !== "boolean") {
+        throw new Error("each proof step must be { hash: 64-hex, isLeft: boolean }");
+      }
+    }
+
+    const rec = normalizeRecord(bundle.leaf, "bundle.leaf");
+    const canonical = canonicalBytes(rec);
+    computedLeafHash = toHex(leafHash(fromHex(bundle.salt, "salt"), canonical));
+    checks.leafHashMatches = typeof bundle.leafHash === "string" && plainHex(bundle.leafHash) === computedLeafHash;
+
+    const rootBuf = fromHex(bundle.root, "root");
+    checks.proofValid = verifyProof(fromHex(computedLeafHash, "leaf"), bundle.proof, rootBuf);
+
+    if (options.expectedRoot !== undefined) {
+      checks.expectedRootMatches = plainHex(options.expectedRoot) === bundle.root;
+    }
+    if (options.manifest !== undefined) {
+      const m = assertManifest(options.manifest, { requireContentHash: false });
+      checks.manifestMatches =
+        plainHex(m.merkleRoot) === bundle.root &&
+        m.businessDate === bundle.businessDate &&
+        (bundle.version === undefined || m.version === bundle.version) &&
+        m.recordCount === bundle.recordCount &&
+        (bundle.dotnetSnapshotId === undefined ||
+          String(m.dotnetSnapshotId).toLowerCase() === String(bundle.dotnetSnapshotId).toLowerCase());
+      if (options.expectedManifestHash !== undefined) {
+        checks.manifestHashMatches = manifestHash(m) === plainHex(options.expectedManifestHash);
+      }
+    }
+  } catch (e) {
+    error = e.message;
+    checks.leafHashMatches = false;
+    checks.proofValid = false;
   }
 
   const valid =
-    checks.leafHashMatches && checks.proofValid && checks.expectedRootMatches && checks.manifestMatches && checks.manifestHashMatches;
+    !error &&
+    checks.leafHashMatches &&
+    checks.proofValid &&
+    checks.expectedRootMatches &&
+    checks.manifestMatches &&
+    checks.manifestHashMatches;
 
   return {
     valid,
-    snapshotId: bundle.snapshotId,
-    businessDate: bundle.businessDate,
-    version: bundle.version,
-    root: bundle.root,
-    recordCount: bundle.recordCount,
+    error,
     computedLeafHash,
-    checks
+    checks,
+    dotnetSnapshotId: bundle && bundle.dotnetSnapshotId,
+    businessDate: bundle && bundle.businessDate,
+    version: bundle && bundle.version,
+    recordCount: bundle && bundle.recordCount,
+    root: bundle && bundle.root
   };
 }
 
 /**
- * Verifies a bundle against the on-chain record using read-only calls.
- * getRoot and verifyProof are view calls (eth_call), never transactions.
+ * Verifies a bundle against the on-chain record using read-only calls
+ * (getRoot + verifyProof are view functions / eth_call — never transactions).
+ * Privacy: calldata of eth_call requests may be visible to the RPC provider;
+ * real customer leaves must only be checked against nodes you trust.
  */
-async function verifyOnChain(bundle, registryContract, options = {}) {
+async function verifyOnChain(bundle, registry, options = {}) {
   const local = verifyBundle(bundle, options);
-  const onChain = await registryContract.getRoot(bundle.businessDate, bundle.version);
+  const onChain = await registry.getRoot(bundle.businessDate, bundle.version);
   const onChainRoot = onChain.root ?? onChain[0];
   const onChainManifestHash = onChain.manifestHash ?? onChain[1];
   const onChainRecordCount = onChain.recordCount ?? onChain[2];
   const onChainPublisher = onChain.publisher ?? onChain[4];
-  const proofValidOnChain = await registryContract.verifyProof(
+
+  const proofValidOnChain = await registry.verifyProof(
     bundle.businessDate,
     bundle.version,
-    local.computedLeafHash,
-    bundle.proof
+    toBytes32(local.computedLeafHash),
+    bundle.proof.map((s) => toBytes32(plainHex(s.hash))),
+    bundle.proof.map((s) => s.isLeft)
   );
 
-  const rootMatchesOnChain = onChainRoot.toLowerCase() === bundle.root.toLowerCase();
+  const rootMatchesOnChain = plainHex(onChainRoot) === plainHex(bundle.root);
   const recordCountMatchesOnChain = onChainRecordCount.toString() === String(bundle.recordCount);
   const localWithChainRoot = verifyBundle(bundle, { ...options, expectedRoot: onChainRoot });
   let manifestHashMatches = local.checks.manifestHashMatches;
   if (options.manifest !== undefined) {
-    manifestHashMatches =
-      manifestHashMatches && manifestHash(options.manifest).toLowerCase() === onChainManifestHash.toLowerCase();
+    manifestHashMatches = manifestHashMatches && manifestHash(options.manifest) === plainHex(onChainManifestHash);
   }
 
   return {
@@ -211,14 +201,14 @@ async function verifyOnChain(bundle, registryContract, options = {}) {
       localWithChainRoot.valid &&
       proofValidOnChain === true &&
       manifestHashMatches,
-    snapshotId: bundle.snapshotId,
+    dotnetSnapshotId: bundle.dotnetSnapshotId,
     businessDate: bundle.businessDate,
     version: bundle.version,
     root: bundle.root,
     onChainRoot,
     onChainManifestHash,
-    onChainRecordCount: onChainRecordCount.toString(),
-    onChainPublisher: onChainPublisher ? String(onChainPublisher) : undefined,
+    onChainRecordCount,
+    onChainPublisher,
     proofValidOnChain,
     rootMatchesOnChain,
     recordCountMatchesOnChain,
@@ -228,6 +218,9 @@ async function verifyOnChain(bundle, registryContract, options = {}) {
 }
 
 module.exports = {
+  PROOF_SCHEMA,
+  toBytes32,
+  plainHex,
   createProof,
   verifyBundle,
   verifyOnChain

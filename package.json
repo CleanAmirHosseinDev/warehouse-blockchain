@@ -13,14 +13,16 @@
     "deploy:arbitrumSepolia": "hardhat run scripts/deploy.js --network arbitrumSepolia",
     "grant-uploader": "hardhat run scripts/grant-uploader.js",
     "validate:deploy": "hardhat run scripts/validate-deployment.js",
-    "local:flow": "hardhat compile && node scripts/local-flow.js",
+    "local:flow": "hardhat compile && hardhat run scripts/local-flow.js",
     "bench": "node scripts/benchmark.js",
     "snapshot:build": "node scripts/snapshot-cli.js build",
     "snapshot:publish": "node scripts/snapshot-cli.js publish",
     "snapshot:proof": "node scripts/snapshot-cli.js proof",
     "snapshot:verify": "node scripts/snapshot-cli.js verify",
     "snapshot:recover": "node scripts/snapshot-cli.js recover",
-    "vectors:dotnet": "dotnet run --project dotnet/CanonicalVectors/CanonicalVectors.csproj -- vectors/golden-vectors.json"
+    "vectors:dotnet": "dotnet run --project dotnet/CanonicalVectors/CanonicalVectors.csproj -- vectors/golden-vectors.json",
+    "vectors:generate": "dotnet run --project dotnet/DotNetGoldenVectors -- vectors vectors/dotnet-golden-vectors.json",
+    "vectors:e2e": "dotnet run --project dotnet/DotNetGoldenVectors -- e2e test/fixtures/e2e-dotnet-fixture.json"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-toolbox": "^5.0.0",

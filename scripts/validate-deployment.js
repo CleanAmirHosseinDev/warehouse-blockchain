@@ -76,7 +76,7 @@ async function main() {
       publishedAt: rec.publishedAt.toString(),
       publisher: rec.publisher
     });
-    await registry.verifyProof(date, version, rec.root, []); // read-only call must not revert
+    await registry.verifyProof(date, version, rec.root, [], []); // read-only call must not revert
   }
 
   const failed = Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => name);

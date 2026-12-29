@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { ethers } = require("hardhat");
+const { sha256, parentHash } = require("../src/index");
 
 const ADMIN_ROLE = ethers.ZeroHash;
 const UPLOADER_ROLE = ethers.keccak256(ethers.toUtf8Bytes("UPLOADER_ROLE"));
@@ -193,12 +194,14 @@ describe("DailyRootRegistry", function () {
     });
   });
 
-  describe("reads and verifyProof", function () {
+  describe("reads and verifyProof (ordered SHA-256)", function () {
     it("reverts with RootNotFound for missing dates and versions", async function () {
       const { registry, uploader } = await fixture();
       await expect(registry.getRoot(DATE, 1)).to.be.revertedWithCustomError(registry, "RootNotFound").withArgs(DATE, 1);
       await expect(registry.getLatestRoot(DATE)).to.be.revertedWithCustomError(registry, "RootNotFound").withArgs(DATE, 0);
-      await expect(registry.verifyProof(DATE, 1, anyHash("leaf"), [])).to.be.revertedWithCustomError(registry, "RootNotFound").withArgs(DATE, 1);
+      await expect(
+        registry.verifyProof(DATE, 1, anyHash("leaf"), [], [])
+      ).to.be.revertedWithCustomError(registry, "RootNotFound").withArgs(DATE, 1);
 
       await publish(registry, uploader, { version: 1 });
       await expect(registry.getRoot(DATE, 2)).to.be.revertedWithCustomError(registry, "RootNotFound").withArgs(DATE, 2);
@@ -209,9 +212,67 @@ describe("DailyRootRegistry", function () {
       const leaf = anyHash("single-leaf");
       await publish(registry, uploader, { root: leaf, manifestHash: anyHash("manifest") });
 
-      expect(await registry.verifyProof(DATE, 1, leaf, [])).to.equal(true);
-      expect(await registry.verifyProof(DATE, 1, anyHash("other"), [])).to.equal(false);
-      expect(await registry.verifyProof(DATE, 1, leaf, [anyHash("sibling")])).to.equal(false);
+      expect(await registry.verifyProof(DATE, 1, leaf, [], [])).to.equal(true);
+      expect(await registry.verifyProof(DATE, 1, anyHash("other"), [], [])).to.equal(false);
+      expect(await registry.verifyProof(DATE, 1, leaf, [anyHash("sibling")], [true])).to.equal(false);
+      expect(await registry.verifyProof(DATE, 1, leaf, [anyHash("sibling")], [])).to.equal(false);
+    });
+
+    it("verifies ordered SHA-256 proofs with isLeft orientation (3-leaf odd tree)", async function () {
+      const { registry, uploader } = await fixture();
+      const l0 = sha256(Buffer.from([0]));
+      const l1 = sha256(Buffer.from([1]));
+      const l2 = sha256(Buffer.from([2]));
+      const p01 = parentHash(l0, l1);
+      const p22 = parentHash(l2, l2);
+      const root = parentHash(p01, p22);
+      await publish(registry, uploader, { root: "0x" + root.toString("hex"), manifestHash: anyHash("m") });
+
+      const hex = (b) => "0x" + b.toString("hex");
+      // Leaf 0: [{l1,true},{p22,true}]
+      expect(await registry.verifyProof(DATE, 1, hex(l0), [hex(l1), hex(p22)], [true, true])).to.equal(true);
+      // Leaf 1: [{l0,false},{p22,true}]
+      expect(await registry.verifyProof(DATE, 1, hex(l1), [hex(l0), hex(p22)], [false, true])).to.equal(true);
+      // Leaf 2 (odd tail): self-sibling isLeft=true, then p01 isLeft=false
+      expect(await registry.verifyProof(DATE, 1, hex(l2), [hex(l2), hex(p01)], [true, false])).to.equal(true);
+      // Wrong orientations fail (ordered pairs, never sorted)
+      expect(await registry.verifyProof(DATE, 1, hex(l0), [hex(l1), hex(p22)], [false, true])).to.equal(false);
+      expect(await registry.verifyProof(DATE, 1, hex(l2), [hex(l2), hex(p01)], [false, true])).to.equal(false);
+    });
+
+    it("emits only publication metadata in events (privacy)", async function () {
+      const { registry, uploader } = await fixture();
+      const tx = await publish(registry, uploader, { recordCount: 7 });
+      const receipt = await tx.wait();
+
+      const fragment = registry.interface.getEvent("RootPublished");
+      expect(fragment.inputs.map((i) => i.name)).to.deep.equal([
+        "businessDate",
+        "version",
+        "root",
+        "manifestHash",
+        "recordCount",
+        "publishedAt",
+        "publisher"
+      ]);
+
+      const events = receipt.logs
+        .map((l) => {
+          try {
+            return registry.interface.parseLog(l);
+          } catch (e) {
+            return null;
+          }
+        })
+        .filter(Boolean);
+      const ev = events.find((e) => e.name === "RootPublished");
+      expect(ev).to.not.be.undefined;
+      expect(ev.args.businessDate).to.equal(BigInt(DATE));
+      expect(ev.args.version).to.equal(1n);
+      expect(ev.args.recordCount).to.equal(7n);
+      expect(ev.args.publisher).to.equal(uploader.address);
+      expect(ev.args.root).to.match(/^0x[0-9a-f]{64}$/);
+      expect(ev.args.manifestHash).to.match(/^0x[0-9a-f]{64}$/);
     });
   });
 

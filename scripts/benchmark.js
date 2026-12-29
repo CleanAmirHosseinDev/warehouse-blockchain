@@ -2,36 +2,39 @@
  * Benchmark (synthetic data only).
  *
  * Phase A (default N = 1,000,000 records):
- *   leaf hashing, Merkle tree build, proof generation and proof verification.
+ *   normalize + canonical encoding, SHA-256 leaf hashing, ordered Merkle tree
+ *   build, proof generation and proof verification.
  *
  * Phase B (default B = 100,000 records):
- *   full snapshot build (normalize + salts + sort + tree + manifest),
- *   backup package creation (gzip + AES-256-GCM), decryption, full recovery
- *   verification (hash check + decrypt + rebuild + root compare), proof
- *   creation/verification and in-memory restore validation.
+ *   full artifact build (normalize + canonical order + duplicate check + salts
+ *   + tree + proofs), integrity verification, manifest + SHA-256 manifestHash,
+ *   single-leaf proof create/verify and in-memory restore validation.
  *
- * Reports wall-clock times and memory. Environment is included so numbers
- * can be interpreted. Nothing here touches a network or disk.
+ * Note: encrypted backups are the .NET Phase 5 domain
+ * (CustomerAssetSnapshotBackupService); the JS pipeline consumes .NET envelopes
+ * and never creates its own backups, so no encryption timing is included here.
+ *
+ * Reports wall-clock times and memory. Nothing here touches a network or disk.
  */
 const crypto = require("crypto");
 const os = require("os");
 const { performance } = require("perf_hooks");
 const {
-  LEAF_DOMAIN,
-  LEAF_TYPES,
-  computeLeafHash,
+  normalizeRecord,
+  canonicalBytes,
+  leafHash,
   buildTree,
-  getProof,
+  buildLevels,
+  generateProof,
   verifyProof,
-  buildSnapshot,
-  sealSnapshot,
-  decryptBackup,
-  recoverSnapshot,
+  buildArtifact,
+  verifyArtifactIntegrity,
+  createManifest,
+  manifestHash,
   createProof,
   verifyBundle,
   restoreSnapshot,
-  MemoryRestoreTarget,
-  newBackupKey
+  MemoryRestoreTarget
 } = require("../src/index");
 
 function arg(name, fallback) {
@@ -47,17 +50,28 @@ function ms(start) {
   return Math.round(performance.now() - start);
 }
 
-function makeRecords(n, businessDate) {
+const UNITS = ["GRAM", "KILOGRAM", "TONNE", "PIECE", "BALE", "BAR", "SHEET"];
+
+/** Synthetic .NET-shaped records. Amounts are built as F6 strings without floats. */
+function makeNetRecords(n, businessDate) {
   const records = new Array(n);
   for (let i = 0; i < n; i++) {
+    const isNone = i % 10 === 0;
+    const isDebt = !isNone && i % 2 === 0;
     records[i] = {
-      customerId: String(i % 10000000000).padStart(10, "0"),
-      securitiesCode: `SEC-${i % 1000}`,
-      warehouseCode: `WH-${i % 50}`,
-      assetQuantity: String((i + 1) * 1000),
-      assetUnit: "GRAM",
-      debtAmountRial: String(i % 100000),
-      businessDate
+      customerId: String(i + 1),
+      customerUniqueCode: String(1000000000 + (i % 1000000000)),
+      customerDisplayCode: `C-${i % 100000}`,
+      customerDerivativesCode: i % 3 === 0 ? null : `D-${i % 100000}`,
+      warehouseGroupId: isNone ? null : String(1 + (i % 500)),
+      warehouseGroupName: isNone ? null : `WG-${i % 50}`,
+      commodityId: isNone ? null : String(1 + (i % 20)),
+      unitName: isNone ? null : UNITS[i % UNITS.length],
+      recordKind: isNone ? 0 : isDebt ? 2 : 1,
+      walletType: isNone ? 0 : 1 + (i % 7),
+      walletScope: isNone ? 0 : i % 3,
+      amount: isNone ? "0.000000" : isDebt ? `-${(i % 99991) + 1}.250000` : `${(i % 99991) + 1}.500000`,
+      businessDay: businessDate
     };
   }
   return records;
@@ -78,26 +92,17 @@ async function main() {
     node: process.version
   };
 
-  // ---------------- Phase A: large Merkle tree ----------------
+  // ---------------- Phase A: large ordered SHA-256 Merkle tree ----------------
   const m0 = process.memoryUsage();
   const t0 = performance.now();
+  const raw = makeNetRecords(n, businessDate);
+  const normalized = raw.map((r, i) => normalizeRecord(r, `record ${i}`));
+  const canonical = normalized.map((r) => canonicalBytes(r));
   const leafHashes = new Array(n);
   for (let i = 0; i < n; i++) {
-    const salt = "0x" + crypto.randomBytes(32).toString("hex");
-    const values = [
-      LEAF_DOMAIN,
-      salt,
-      String(i % 10000000000).padStart(10, "0"),
-      `SEC-${i % 1000}`,
-      `WH-${i % 50}`,
-      BigInt(i + 1) * 1000n,
-      "GRAM",
-      BigInt(i % 100000),
-      businessDate
-    ];
-    leafHashes[i] = computeLeafHash(values, LEAF_TYPES);
+    leafHashes[i] = leafHash(crypto.randomBytes(32), canonical[i]);
   }
-  const leafHashingMs = ms(t0);
+  const hashingMs = ms(t0);
   const m1 = process.memoryUsage();
 
   const t1 = performance.now();
@@ -105,12 +110,13 @@ async function main() {
   const treeBuildMs = ms(t1);
   const m2 = process.memoryUsage();
 
-  const probe = leafHashes[Math.floor(n / 2)];
+  const centerIndex = Math.floor(n / 2);
+  const levels = buildLevels(leafHashes);
   const tp = performance.now();
-  const proof = getProof(tree, probe);
+  const proof = generateProof(levels, centerIndex);
   const proofGenMs = ms(tp);
   const tv = performance.now();
-  const proofOk = verifyProof(tree.root, probe, proof);
+  const proofOk = verifyProof(leafHashes[centerIndex], proof, tree.rootBuffer);
   const proofVerifyMs = ms(tv);
   if (!proofOk) throw new Error("internal error: proof did not verify");
 
@@ -118,72 +124,62 @@ async function main() {
   const merkle = {
     records: n,
     root: tree.root,
-    leafHashingMs,
+    hashingMs,
     treeBuildMs,
-    totalTreeMs: leafHashingMs + treeBuildMs,
+    totalTreeMs: hashingMs + treeBuildMs,
     proofLength: proof.length,
     proofGenerationMs: proofGenMs,
     proofVerificationMs: proofVerifyMs,
     proofVerified: true,
     memoryMb: {
       beforeRss: mb(m0.rss),
-      afterLeafHashingHeapUsed: mb(m1.heapUsed),
+      afterHashingHeapUsed: mb(m1.heapUsed),
       afterTreeHeapUsed: mb(m2.heapUsed),
       afterTreeRss: mb(m2.rss),
       peakRss: mb(maxRss)
     }
   };
   // Free large arrays before Phase B.
+  raw.length = 0;
+  normalized.length = 0;
+  canonical.length = 0;
   leafHashes.length = 0;
-  tree.nodes.length = 0;
-  tree.sortedLeaves.length = 0;
 
-  // ---------------- Phase B: backup + recovery ----------------
-  const key = newBackupKey();
-  const records = makeRecords(b, businessDate);
-
+  // ---------------- Phase B: artifact build + verify + proof + restore ----------------
   const tb0 = performance.now();
-  const snapshot = buildSnapshot({ businessDate, version: 1, records, createdAt: "2026-12-01T21:00:00.000Z" });
-  const snapshotBuildMs = ms(tb0);
+  const records = makeNetRecords(b, businessDate);
+  const artifact = buildArtifact({
+    businessDay: businessDate,
+    records,
+    createdAtUtc: "2026-12-01T21:00:00.000Z"
+  });
+  const buildMs = ms(tb0);
 
-  const te0 = performance.now();
-  const sealed = sealSnapshot({
+  const ti0 = performance.now();
+  const integrity = verifyArtifactIntegrity(artifact);
+  const integrityMs = ms(ti0);
+  if (!integrity.valid) throw new Error(`internal error: artifact integrity failed: ${integrity.error}`);
+
+  const manifest = createManifest({
+    dotnetSnapshotId: artifact.snapshotId,
     businessDate,
     version: 1,
-    records,
-    createdAt: "2026-12-01T21:00:00.000Z",
-    keyHex: key
+    recordCount: artifact.recordCount,
+    merkleRoot: integrity.computedRoot,
+    encodingVersion: artifact.encodingVersion,
+    createdAt: artifact.createdAtUtc
   });
-  const sealMs = ms(te0);
-
-  const td0 = performance.now();
-  const decryptedData = decryptBackup(sealed.envelope, key);
-  const decryptMs = ms(td0);
-  if (decryptedData.recordCount !== b) throw new Error("internal error: decrypted count mismatch");
-
-  const tr0 = performance.now();
-  const recovered = await recoverSnapshot({
-    envelope: sealed.envelope,
-    manifest: sealed.manifest,
-    expectedManifestHash: sealed.manifestHash,
-    keyHex: key
-  });
-  const recoveryVerifyMs = ms(tr0);
-  if (!recovered.valid) throw new Error("internal error: recovery failed");
+  const mHash = manifestHash(manifest);
 
   const tp0 = performance.now();
-  const singleProof = createProof(sealed.data, {
-    customerId: records[0].customerId,
-    securitiesCode: records[0].securitiesCode,
-    warehouseCode: records[0].warehouseCode
-  });
+  const singleProof = createProof(artifact, Math.floor(b / 2));
   const proofCreateMs = ms(tp0);
 
   const tv0 = performance.now();
   const singleProofValid = verifyBundle(singleProof, {
-    expectedRoot: sealed.root,
-    manifest: sealed.manifest,
-    expectedManifestHash: sealed.manifestHash
+    expectedRoot: integrity.computedRoot,
+    manifest,
+    expectedManifestHash: mHash
   }).valid;
   const singleProofVerifyMs = ms(tv0);
   if (!singleProofValid) throw new Error("internal error: bundle proof failed");
@@ -191,26 +187,20 @@ async function main() {
   const restoreTarget = new MemoryRestoreTarget();
   const ts0 = performance.now();
   const restoreResult = await restoreSnapshot({
-    snapshotId: sealed.snapshotId,
-    records: recovered.records,
+    snapshotId: artifact.snapshotId,
+    records: artifact.records.map((r) => ({ ...r })),
     target: restoreTarget
   });
   const restoreMs = ms(ts0);
-  if (!restoreResult.postRestoreValid) throw new Error("internal error: restore validation failed");
+  if (!restoreResult.postRestoreValid) throw new Error(`internal error: restore validation failed: ${restoreResult.error}`);
 
-  const backup = {
+  const pipeline = {
     records: b,
-    snapshotId: sealed.snapshotId,
-    root: sealed.root,
-    manifestHash: sealed.manifestHash,
-    encryptedBackupHash: sealed.encryptedBackupHash,
-    snapshotBuildMs,
-    sealMs,
-    encryptMs: Math.max(0, sealMs - snapshotBuildMs),
-    plaintextBytes: sealed.envelopeBytes ? undefined : undefined,
-    ciphertextBytes: Buffer.from(sealed.envelope.ciphertext, "base64").length,
-    decryptMs,
-    recoveryVerifyMs,
+    snapshotId: artifact.snapshotId,
+    root: artifact.rootHash,
+    manifestHash: mHash,
+    artifactBuildMs: buildMs,
+    integrityVerifyMs,
     proofCreateMs,
     proofVerifyMs: singleProofVerifyMs,
     proofLength: singleProof.proof.length,
@@ -221,10 +211,12 @@ async function main() {
   console.log(
     JSON.stringify(
       {
-        note: "Synthetic data. Times are wall-clock milliseconds on the machine below; no disk or network I/O included.",
+        note:
+          "Synthetic data. Times are wall-clock milliseconds on the machine below; no disk or network I/O included. " +
+          "Encrypted backups are owned by .NET Phase 5; the JS pipeline consumes .NET envelopes.",
         environment,
         merkle,
-        backup
+        pipeline
       },
       null,
       2

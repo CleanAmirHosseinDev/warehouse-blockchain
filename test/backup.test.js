@@ -1,339 +1,123 @@
+/**
+ * Tests for the .NET encrypted envelope adapter (AES-256-GCM + AAD binding).
+ * Uses the REAL envelope produced by the .NET AesGcmSnapshotArtifactCipher in
+ * test/fixtures/e2e-dotnet-fixture.json (synthetic data, synthetic key).
+ */
 const { expect } = require("chai");
-const crypto = require("crypto");
-const fs = require("fs");
-const path = require("path");
-const zlib = require("zlib");
-const { ethers } = require("ethers");
 const {
-  sealSnapshot,
-  encryptBackup,
-  decryptBackup,
-  encryptedBackupHash,
-  verifyEncryptedBackupHash,
-  validateEnvelope,
-  newBackupKey,
-  buildSnapshot,
-  manifestHash,
-  canonicalJson,
-  assertManifest,
-  DirectoryDestination,
-  storeSnapshot,
-  assertDestinations,
-  MANIFEST_FILE,
-  BACKUP_FILE
+  parseDotnetEnvelope,
+  contentHashOf,
+  verifyContentHash,
+  decryptEnvelope,
+  decryptEnvelopeArtifact,
+  buildAdditionalAuthenticatedData,
+  parseDotnetArtifact
 } = require("../src/index");
-const { DATE, makeRecords, tempDir, removeDir, clone } = require("./helpers");
+const { loadDotnetFixture } = require("./helpers");
 
-const FIXED_IV = "0x" + "11".repeat(12);
+const flipHex = (hex) => {
+  const b = Buffer.from(hex, "hex");
+  b[0] ^= 0xff;
+  return b.toString("hex");
+};
 
-function sealed(overrides = {}) {
-  return sealSnapshot({
-    businessDate: overrides.businessDate ?? DATE,
-    version: overrides.version ?? 1,
-    records: overrides.records ?? makeRecords(),
-    createdAt: overrides.createdAt ?? "2026-12-01T21:00:00.000Z",
-    saltFn: overrides.saltFn,
-    keyHex: overrides.keyHex ?? newBackupKey(),
-    iv: overrides.iv
-  });
-}
-
-describe("backup package (gzip + AES-256-GCM)", function () {
-  it("seals snapshot data into an encrypted backup and a public manifest", function () {
-    const key = newBackupKey();
-    const s = sealed({ key: key, keyHex: key });
-    const envelope = s.envelope;
-    expect(envelope.envelopeVersion).to.equal(1);
-    expect(envelope.encryptionVersion).to.equal(1);
-    expect(envelope.algorithm).to.equal("aes-256-gcm");
-    expect(envelope.compression).to.equal("gzip");
-    expect(envelope.iv).to.have.length(24);
-    expect(envelope.tag).to.have.length(32);
-
-    // Hash binding: manifest.encryptedBackupHash = keccak256(ciphertext).
-    const ciphertext = Buffer.from(envelope.ciphertext, "base64");
-    expect(s.encryptedBackupHash).to.equal(ethers.keccak256(ciphertext));
-    expect(s.manifest.encryptedBackupHash).to.equal(s.encryptedBackupHash);
-    expect(verifyEncryptedBackupHash(envelope, s.manifest.encryptedBackupHash)).to.equal(true);
-    expect(verifyEncryptedBackupHash(envelope, "0x" + "00".repeat(32))).to.equal(false);
-    expect(s.manifestHash).to.equal(manifestHash(s.manifest));
-    expect(s.manifest.merkleRoot).to.equal(s.root);
-    expect(assertManifest(s.manifest)).to.equal(s.manifest);
-
-    // Envelope and manifest contain no plaintext customer data or salts.
-    const envelopeText = JSON.stringify(envelope);
-    for (const secret of ["0000000001", "SEC-A", "WH-1", "salt", "records"]) {
-      expect(envelopeText).to.not.include(secret);
-      expect(JSON.stringify(s.manifest)).to.not.include(secret);
-    }
-
-    // Decrypt returns identical snapshot data.
-    expect(decryptBackup(envelope, key)).to.deep.equal(s.data);
-    expect(decryptBackup(s.envelopeBytes.toString("utf8"), key)).to.deep.equal(s.data);
-  });
-
-  it("compresses before encryption", function () {
-    const key = newBackupKey();
-    const built = buildSnapshot({ businessDate: DATE, version: 1, records: makeRecords(), createdAt: "t", saltFn: () => "0x" + "22".repeat(32) });
-    const plaintext = Buffer.from(canonicalJson(built.data), "utf8");
-    const backup = encryptBackup(built.data, key);
-    const ciphertext = Buffer.from(backup.envelope.ciphertext, "base64");
-    const compressed = zlib.gzipSync(plaintext, { level: 9 });
-    expect(compressed.length).to.be.lessThan(plaintext.length);
-    expect(ciphertext.length).to.equal(compressed.length);
-    expect(backup.plaintextBytes).to.equal(plaintext.length);
-    expect(backup.compressedBytes).to.equal(compressed.length);
-  });
-
-  it("uses a fresh IV for every encryption (no nonce reuse)", function () {
-    const key = newBackupKey();
-    const s1 = sealed({ keyHex: key });
-    const s2 = sealed({ keyHex: key });
-    expect(s1.envelope.iv).to.not.equal(s2.envelope.iv);
-    expect(s1.envelope.ciphertext).to.not.equal(s2.envelope.ciphertext);
-    expect(s1.envelope.tag).to.not.equal(s2.envelope.tag);
-    expect(s1.encryptedBackupHash).to.not.equal(s2.encryptedBackupHash);
-    expect(Buffer.from(s1.envelope.iv, "hex")).to.have.length(12);
-  });
-
-  it("deterministic with an injected IV (test vectors only)", function () {
-    const key = "0x" + "33".repeat(32);
-    const s1 = sealed({ keyHex: key, iv: FIXED_IV, saltFn: (r) => ethers.keccak256(ethers.toUtf8Bytes(r.customerId)) });
-    const s2 = sealed({ keyHex: key, iv: FIXED_IV, saltFn: (r) => ethers.keccak256(ethers.toUtf8Bytes(r.customerId)) });
-    expect(s1.envelope).to.deep.equal(s2.envelope);
-    expect(s1.encryptedBackupHash).to.equal(s2.encryptedBackupHash);
-    expect(s1.manifest).to.deep.equal(s2.manifest);
-    expect(() => encryptBackup(s1.data, key, { iv: "0x1234" })).to.throw(/IV/);
-  });
-
-  it("fails on wrong key, tampered ciphertext, tag, IV and malformed envelopes", function () {
-    const key = newBackupKey();
-    const otherKey = newBackupKey();
-    const s = sealed({ keyHex: key });
-
-    expect(() => decryptBackup(s.envelope, otherKey)).to.throw(/wrong key or tampered/);
-
-    const parsed = clone(s.envelope);
-    const ct = Buffer.from(parsed.ciphertext, "base64");
-    ct[0] ^= 0xff;
-    expect(() => decryptBackup({ ...parsed, ciphertext: ct.toString("base64") }, key)).to.throw(/wrong key or tampered/);
-
-    expect(() => decryptBackup({ ...parsed, tag: "00".repeat(16) }, key)).to.throw(/wrong key or tampered/);
-
-    const iv = Buffer.from(parsed.iv, "hex");
-    iv[0] ^= 0xff;
-    expect(() => decryptBackup({ ...parsed, iv: iv.toString("hex") }, key)).to.throw(/wrong key or tampered/);
-
-    expect(() => decryptBackup("not json", key)).to.throw(/not valid JSON/);
-    expect(() => decryptBackup(null, key)).to.throw(/must be an object/);
-    expect(() => decryptBackup([], key)).to.throw(/must be an object/);
-    expect(() => decryptBackup({ ...parsed, envelopeVersion: 2 }, key)).to.throw(/envelopeVersion/);
-    expect(() => decryptBackup({ ...parsed, encryptionVersion: 2 }, key)).to.throw(/encryptionVersion/);
-    expect(() => decryptBackup({ ...parsed, algorithm: "aes-256-cbc" }, key)).to.throw(/algorithm/);
-    expect(() => decryptBackup({ ...parsed, compression: "none" }, key)).to.throw(/compression/);
-    expect(() => decryptBackup({ ...parsed, iv: "00" }, key)).to.throw(/IV length/);
-    expect(() => decryptBackup({ ...parsed, tag: "00" }, key)).to.throw(/tag length/);
-    expect(() => decryptBackup({ ...parsed, ciphertext: "" }, key)).to.throw(/ciphertext is empty/);
-    expect(() => decryptBackup({ ...parsed, ciphertext: 5 }, key)).to.throw(/malformed/);
-    expect(() => decryptBackup(s.envelope, "0x1234")).to.throw(/32-byte hex/);
-    expect(() => encryptBackup(s.data, "0x1234")).to.throw(/32-byte hex/);
-    expect(() => validateEnvelope("{}")).to.throw(/envelopeVersion/);
-  });
-
-  it("rejects corrupted compressed data after authentic decryption", function () {
-    // Valid AES-GCM ciphertext whose plaintext is not gzip data.
-    const key = newBackupKey();
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv("aes-256-gcm", Buffer.from(ethers.getBytes(key)), iv, { authTagLength: 16 });
-    const ciphertext = Buffer.concat([cipher.update(Buffer.from("not-gzip")), cipher.final()]);
-    const envelope = {
-      envelopeVersion: 1,
-      encryptionVersion: 1,
-      algorithm: "aes-256-gcm",
-      compression: "gzip",
-      iv: iv.toString("hex"),
-      tag: cipher.getAuthTag().toString("hex"),
-      ciphertext: ciphertext.toString("base64")
-    };
-    expect(() => decryptBackup(envelope, key)).to.throw(/decompression failed/);
-    expect(verifyEncryptedBackupHash(envelope, "0x" + "00".repeat(32))).to.equal(false);
-  });
-
-  it("rejects invalid snapshot data before encrypting", function () {
-    const key = newBackupKey();
-    const b = buildSnapshot({ businessDate: DATE, version: 1, records: makeRecords(), createdAt: "t" });
-    expect(() => encryptBackup(null, key)).to.throw(/must be an object/);
-    expect(() => encryptBackup({ ...b.data, recordCount: 1 }, key)).to.throw(/recordCount/);
-    expect(() => verifyEncryptedBackupHash(sealSnapshot({ businessDate: DATE, version: 1, records: makeRecords(), keyHex: key }).envelope, "0x12")).to.throw(/32-byte/);
-  });
-});
-
-describe("independent backup destinations", function () {
-  let root;
+describe(".NET encrypted envelope adapter", function () {
+  const fixture = loadDotnetFixture();
+  let envelope;
 
   beforeEach(function () {
-    root = tempDir();
+    envelope = parseDotnetEnvelope(fixture.envelopeJson);
   });
 
-  afterEach(function () {
-    removeDir(root);
+  it("parses the .NET PascalCase envelope from the fixture", function () {
+    expect(envelope.formatVersion).to.equal(1);
+    expect(envelope.algorithm).to.equal("AES-256-GCM");
+    expect(envelope.snapshotId).to.equal(fixture.dotnetSnapshotId);
+    expect(envelope.keyId).to.equal(fixture.keyId);
+    expect(envelope.nonce).to.match(/^[0-9a-f]{24}$/);
+    expect(envelope.authenticationTag).to.match(/^[0-9a-f]{32}$/);
   });
 
-  function destinations() {
-    return {
-      destinations: [
-        new DirectoryDestination({ name: "primary", dir: path.join(root, "store-a") }),
-        new DirectoryDestination({ name: "secondary", dir: path.join(root, "store-b") })
-      ],
-      immutable: new DirectoryDestination({ name: "worm", dir: path.join(root, "worm"), immutable: true })
-    };
-  }
-
-  it("stores and verifies manifest and encrypted backup in 2 destinations + immutable copy", function () {
-    const s = sealed();
-    const { destinations: dests, immutable } = destinations();
-    const res = storeSnapshot({
-      destinations: dests,
-      immutableDestination: immutable,
-      snapshotId: s.snapshotId,
-      manifest: s.manifest,
-      manifestHash: s.manifestHash,
-      envelopeBytes: s.envelopeBytes
-    });
-    expect(res.stored).to.have.length(3);
-    expect(res.verified).to.have.length(3);
-    for (const d of [...dests, immutable]) {
-      const copy = d.get(s.snapshotId);
-      expect(copy[MANIFEST_FILE].toString("utf8")).to.equal(s.manifestBytes.toString("utf8"));
-      expect(copy[BACKUP_FILE].toString("utf8")).to.equal(s.envelopeBytes.toString("utf8"));
-    }
+  it("verifies the fixture content hash (SHA-256 of ciphertext)", function () {
+    expect(verifyContentHash(envelope)).to.equal(true);
+    expect(contentHashOf(envelope)).to.equal(String(envelope.contentHash).toLowerCase());
   });
 
-  it("requires at least two distinct destinations and an immutable copy", function () {
-    const s = sealed();
-    const { destinations: dests, immutable } = destinations();
-    const args = {
-      snapshotId: s.snapshotId,
-      manifest: s.manifest,
-      manifestHash: s.manifestHash,
-      envelopeBytes: s.envelopeBytes
-    };
-    expect(() => assertDestinations([dests[0]], immutable)).to.throw(/at least two/);
-    expect(() => assertDestinations(dests, null)).to.throw(/immutable or offline/);
-    expect(() => assertDestinations([dests[0], dests[0]], immutable)).to.throw(/distinct/);
-    expect(() => assertDestinations([dests[0], immutable], immutable)).to.throw(/distinct/);
-    expect(() => assertDestinations([{ name: "bad" }, dests[1]], immutable)).to.throw(/put\(\) and get\(\)/);
-    expect(() => assertDestinations("nope", immutable)).to.throw(/at least two/);
-    expect(() => storeSnapshot({ ...args, destinations: dests, immutableDestination: null })).to.throw(/immutable or offline/);
+  it("decrypts the fixture envelope to the exact artifact JSON", function () {
+    const plaintext = decryptEnvelope(envelope, fixture.keyHex);
+    expect(plaintext).to.equal(fixture.artifactJson);
+    const artifact = parseDotnetArtifact(plaintext);
+    expect(artifact.snapshotId).to.equal(fixture.dotnetSnapshotId);
   });
 
-  it("does not allow an immutable copy to be replaced with different content", function () {
-    const s = sealed();
-    const { destinations: dests, immutable } = destinations();
-    const files = { [MANIFEST_FILE]: s.manifestBytes, [BACKUP_FILE]: s.envelopeBytes };
-    immutable.put(s.snapshotId, files);
-    // Same bytes: idempotent.
-    expect(() => immutable.put(s.snapshotId, files)).to.not.throw();
-    // Different bytes: rejected.
-    const changed = { ...files, [MANIFEST_FILE]: Buffer.from("{}") };
-    expect(() => immutable.put(s.snapshotId, changed)).to.throw(/immutable destination/);
-    // A normal destination also refuses silent overwrite.
-    dests[0].put(s.snapshotId, files);
-    expect(() => dests[0].put(s.snapshotId, changed)).to.throw(/already has different/);
+  it("decryptEnvelopeArtifact returns envelope + plaintext with identity intact", function () {
+    const result = decryptEnvelopeArtifact(fixture.envelopeJson, fixture.keyHex);
+    expect(result.envelope.snapshotId).to.equal(fixture.dotnetSnapshotId);
+    expect(result.plaintext).to.equal(fixture.artifactJson);
   });
 
-  it("reports missing files, bad snapshotId and bad inputs", function () {
-    const { destinations: dests, immutable } = destinations();
-    expect(() => dests[0].get("0x" + "aa".repeat(32))).to.throw(/backup file missing/);
-    expect(() => dests[0].get("0x1234")).to.throw(/32-byte/);
-    expect(() => dests[0].put("0x1234", {})).to.throw(/32-byte/);
-    expect(() => dests[0].put("0x" + "aa".repeat(32), { x: "not-buffer" })).to.throw(/Buffer/);
-    expect(() => new DirectoryDestination({ name: "", dir: root })).to.throw(/name/);
-    expect(() => new DirectoryDestination({ name: "x", dir: "" })).to.throw(/directory/);
-    const s = sealed();
-    expect(() =>
-      storeSnapshot({
-        destinations: dests,
-        immutableDestination: immutable,
-        snapshotId: s.snapshotId,
-        manifest: s.manifest,
-        manifestHash: s.manifestHash,
-        envelopeBytes: Buffer.from("not-envelope")
-      })
-    ).to.throw(/envelopeVersion|JSON/);
+  it("rejects a wrong key with a single non-leaky authentication error", function () {
+    expect(() => decryptEnvelope(envelope, "0x" + "44".repeat(32))).to.throw(/failed authentication/);
   });
 
-  it("aborts when a destination fails to store or returns corrupted bytes", function () {
-    const s = sealed();
-    const { destinations: dests, immutable } = destinations();
-    const base = {
-      snapshotId: s.snapshotId,
-      manifest: s.manifest,
-      manifestHash: s.manifestHash,
-      envelopeBytes: s.envelopeBytes
-    };
-
-    const failing = {
-      name: "failing",
-      put() {
-        throw new Error("disk full");
-      },
-      get() {
-        throw new Error("unreachable");
-      }
-    };
-    expect(() => storeSnapshot({ ...base, destinations: [dests[0], failing], immutableDestination: immutable })).to.throw(/disk full/);
-
-    const lying = {
-      name: "lying",
-      put() {},
-      get() {
-        return { [MANIFEST_FILE]: Buffer.from("{}"), [BACKUP_FILE]: s.envelopeBytes };
-      }
-    };
-    expect(() => storeSnapshot({ ...base, destinations: [dests[0], lying], immutableDestination: immutable })).to.throw(
-      /manifest readback mismatch/
-    );
-
-    const badBackup = {
-      name: "bad-backup",
-      put() {},
-      get() {
-        return { [MANIFEST_FILE]: s.manifestBytes, [BACKUP_FILE]: Buffer.from("{}") };
-      }
-    };
-    expect(() => storeSnapshot({ ...base, destinations: [dests[0], badBackup], immutableDestination: immutable })).to.throw(
-      /envelopeVersion/
-    );
+  it("rejects tampered ciphertext", function () {
+    const tampered = { ...envelope, ciphertext: flipHex(envelope.ciphertext) };
+    expect(() => decryptEnvelope(tampered, fixture.keyHex)).to.throw(/failed authentication/);
   });
 
-  it("keeps stored copies when a later destination fails", function () {
-    const s = sealed();
-    const { destinations: dests, immutable } = destinations();
-    const failing = {
-      name: "failing",
-      put() {
-        throw new Error("disk full");
-      },
-      get() {
-        throw new Error("unreachable");
-      }
-    };
-    try {
-      storeSnapshot({
-        destinations: [dests[0], dests[1], failing],
-        immutableDestination: immutable,
-        snapshotId: s.snapshotId,
-        manifest: s.manifest,
-        manifestHash: s.manifestHash,
-        envelopeBytes: s.envelopeBytes
-      });
-    } catch (e) {
-      // expected
-    }
-    // Copies already written remain readable and intact.
-    const copy = dests[0].get(s.snapshotId);
-    expect(copy[BACKUP_FILE].toString("utf8")).to.equal(s.envelopeBytes.toString("utf8"));
-    expect(fs.existsSync(path.join(dests[0].dir, s.snapshotId, BACKUP_FILE))).to.equal(true);
+  it("rejects a tampered nonce", function () {
+    const tampered = { ...envelope, nonce: flipHex(envelope.nonce) };
+    expect(() => decryptEnvelope(tampered, fixture.keyHex)).to.throw(/failed authentication/);
+  });
+
+  it("rejects a tampered authentication tag", function () {
+    const tampered = { ...envelope, authenticationTag: flipHex(envelope.authenticationTag) };
+    expect(() => decryptEnvelope(tampered, fixture.keyHex)).to.throw(/failed authentication/);
+  });
+
+  it("rejects KeyId substitution via AAD (even with a structurally valid key id)", function () {
+    const tampered = { ...envelope, keyId: "f".repeat(16) };
+    expect(() => decryptEnvelope(tampered, fixture.keyHex)).to.throw(/failed authentication/);
+  });
+
+  it("rejects SnapshotId substitution via AAD", function () {
+    const tampered = { ...envelope, snapshotId: "11111111-2222-3333-4444-555555555555" };
+    expect(() => decryptEnvelope(tampered, fixture.keyHex)).to.throw(/failed authentication/);
+  });
+
+  it("rejects wrong format version and algorithm at structural validation", function () {
+    expect(() => parseDotnetEnvelope({ ...envelope, formatVersion: 2 })).to.throw(/format version/);
+    expect(() => parseDotnetEnvelope({ ...envelope, algorithm: "aes-256-cbc" })).to.throw(/algorithm/);
+    expect(() => parseDotnetEnvelope({ ...envelope, keyId: "" })).to.throw(/missing key or snapshot identity/);
+  });
+
+  it("reports content-hash mismatch before any decryption attempt", function () {
+    const tampered = { ...envelope, ciphertext: flipHex(envelope.ciphertext) };
+    expect(() => decryptEnvelopeArtifact(tampered, fixture.keyHex)).to.throw(/content hash mismatch/);
+  });
+
+  it("builds the AAD exactly like .NET (BE32 version + length-prefixed UTF-8 strings)", function () {
+    const aad = buildAdditionalAuthenticatedData(envelope);
+    expect(aad.subarray(0, 4).toString("hex")).to.equal("00000001");
+    const algo = Buffer.from("AES-256-GCM", "utf8");
+    expect(aad.readUInt32BE(4)).to.equal(algo.length);
+    expect(aad.subarray(8, 8 + algo.length).toString("utf8")).to.equal("AES-256-GCM");
+    let offset = 8 + algo.length;
+    const keyId = Buffer.from(envelope.keyId, "utf8");
+    expect(aad.readUInt32BE(offset)).to.equal(keyId.length);
+    offset += 4;
+    expect(aad.subarray(offset, offset + keyId.length).toString("utf8")).to.equal(envelope.keyId);
+    offset += keyId.length;
+    const snapshotId = Buffer.from(envelope.snapshotId, "utf8");
+    expect(aad.readUInt32BE(offset)).to.equal(snapshotId.length);
+    offset += 4;
+    expect(aad.subarray(offset, offset + snapshotId.length).toString("utf8")).to.equal(envelope.snapshotId);
+    expect(offset + snapshotId.length).to.equal(aad.length);
+  });
+
+  it("rejects malformed envelopes", function () {
+    expect(() => parseDotnetEnvelope("{not json")).to.throw(/not a valid encrypted envelope/);
+    expect(() => parseDotnetEnvelope(JSON.stringify({ FormatVersion: 1 }))).to.throw();
+    expect(() => parseDotnetEnvelope([])).to.throw(/must be an object/);
   });
 });

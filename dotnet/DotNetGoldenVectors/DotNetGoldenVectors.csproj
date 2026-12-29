@@ -1,0 +1,68 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Dependency-free golden-vector generator for the .NET-aligned protocol.
+
+    It compiles the AUTHORITATIVE .NET source files from the sibling
+    warehouse-management-server repository directly (Compile Include links).
+    The .NET repository is never modified or rebuilt; only its sources are
+    read at build time and two already-built framework DLLs are referenced.
+
+    Override the sibling repo location if the checkout layout differs by
+    passing the NetRepoRoot property on the command line.
+
+    Usage (from the repository root):
+      npm run vectors:generate          (writes vectors/dotnet-golden-vectors.json)
+      npm run vectors:e2e               (writes test/fixtures/e2e-dotnet-fixture.json)
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <NetRepoRoot Condition="'$(NetRepoRoot)' == ''">$(MSBuildThisFileDirectory)..\..\..\warehouse-management-server</NetRepoRoot>
+    <NetAppDir>$(NetRepoRoot)\IME.WarehouseManagement.Reporting\IME.WarehouseManagement.Reporting.App\</NetAppDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="$(NetAppDir)Enums\SnapshotRecordKind.cs" Link="Net\SnapshotRecordKind.cs" />
+    <Compile Include="$(NetAppDir)Enums\SnapshotState.cs" Link="Net\SnapshotState.cs" />
+    <Compile Include="$(NetAppDir)Dtos\CustomerAssetSnapshotRecord.cs" Link="Net\CustomerAssetSnapshotRecord.cs" />
+    <Compile Include="$(NetAppDir)Dtos\CustomerAssetSnapshot.cs" Link="Net\CustomerAssetSnapshot.cs" />
+    <Compile Include="$(NetAppDir)Dtos\SnapshotValidationSummary.cs" Link="Net\SnapshotValidationSummary.cs" />
+    <Compile Include="$(NetAppDir)Dtos\MerkleProofStepDto.cs" Link="Net\MerkleProofStepDto.cs" />
+    <Compile Include="$(NetAppDir)Dtos\MerkleProofDto.cs" Link="Net\MerkleProofDto.cs" />
+    <Compile Include="$(NetAppDir)Dtos\SaltedCustomerAssetRecord.cs" Link="Net\SaltedCustomerAssetRecord.cs" />
+    <Compile Include="$(NetAppDir)Dtos\SnapshotCryptoResult.cs" Link="Net\SnapshotCryptoResult.cs" />
+    <Compile Include="$(NetAppDir)Dtos\SnapshotArtifactDocument.cs" Link="Net\SnapshotArtifactDocument.cs" />
+    <Compile Include="$(NetAppDir)Dtos\SnapshotArtifactRecord.cs" Link="Net\SnapshotArtifactRecord.cs" />
+    <Compile Include="$(NetAppDir)Dtos\SnapshotArtifactEnvelope.cs" Link="Net\SnapshotArtifactEnvelope.cs" />
+    <Compile Include="$(NetAppDir)Exceptions\SnapshotExceptions.cs" Link="Net\SnapshotExceptions.cs" />
+    <Compile Include="$(NetAppDir)Services\CanonicalRecordEncoder.cs" Link="Net\CanonicalRecordEncoder.cs" />
+    <Compile Include="$(NetAppDir)Services\SnapshotHasher.cs" Link="Net\SnapshotHasher.cs" />
+    <Compile Include="$(NetAppDir)Services\SnapshotMerkleTree.cs" Link="Net\SnapshotMerkleTree.cs" />
+    <Compile Include="$(NetAppDir)Services\SnapshotArtifactVerifier.cs" Link="Net\SnapshotArtifactVerifier.cs" />
+    <Compile Include="$(NetAppDir)Services\SnapshotArtifactSerializer.cs" Link="Net\SnapshotArtifactSerializer.cs" />
+    <Compile Include="$(NetAppDir)Services\Abstractions\ICustomerAssetSnapshotService.cs" Link="Net\ICustomerAssetSnapshotService.cs" />
+    <Compile Include="$(NetAppDir)Services\Abstractions\ICustomerAssetSnapshotArtifactStore.cs" Link="Net\ICustomerAssetSnapshotArtifactStore.cs" />
+    <Compile Include="$(NetAppDir)Services\Abstractions\ICustomerAssetSnapshotCryptoService.cs" Link="Net\ICustomerAssetSnapshotCryptoService.cs" />
+    <Compile Include="$(NetAppDir)Services\Abstractions\ISnapshotArtifactCipher.cs" Link="Net\ISnapshotArtifactCipher.cs" />
+    <Compile Include="$(NetAppDir)Services\Abstractions\ISnapshotEncryptionKeyProvider.cs" Link="Net\ISnapshotEncryptionKeyProvider.cs" />
+    <Compile Include="$(NetAppDir)Services\FileSnapshotEncryptionKeyProvider.cs" Link="Net\FileSnapshotEncryptionKeyProvider.cs" />
+    <Compile Include="$(NetAppDir)Services\AesGcmSnapshotArtifactCipher.cs" Link="Net\AesGcmSnapshotArtifactCipher.cs" />
+    <Compile Include="$(NetAppDir)Services\CustomerAssetSnapshotCryptoService.cs" Link="Net\CustomerAssetSnapshotCryptoService.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Already-built framework DLLs from the .NET repo (read-only references). -->
+    <Reference Include="MicroAbp.Framework">
+      <HintPath>$(NetRepoRoot)\Dependencies\MicroAbp.Framework\bin\Debug\net8.0\MicroAbp.Framework.dll</HintPath>
+    </Reference>
+    <Reference Include="Microsoft.Extensions.Logging.Abstractions">
+      <HintPath>$(NetRepoRoot)\IME.WarehouseManagement.App.Test\bin\Debug\net8.0\Microsoft.Extensions.Logging.Abstractions.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

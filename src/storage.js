@@ -1,40 +1,45 @@
-const fs = require("fs");
-const path = require("path");
-const { ethers } = require("ethers");
-const { validateEnvelope, encryptedBackupHash } = require("./backup");
-const { manifestHash } = require("./manifest");
-
 /**
- * Backup storage destinations.
+ * Publication storage destinations (.NET-aligned protocol).
  *
  * A destination is any object with:
  *   name      - label for logs/reports
  *   describe() - returns a non-secret location string for logs
  *   put(snapshotId, files) - stores files map name -> Buffer; must not
  *                            overwrite existing different content
- *   get(snapshotId) - returns { "manifest.json": Buffer, "backup.enc.json": Buffer }
+ *   get(snapshotId) - returns { "manifest.json": Buffer, "backup.enc.json": Buffer|null }
  *
  * DirectoryDestination is the reference adapter: it stores one folder per
- * snapshot under a configured directory. `immutable: true` marks a
- * write-once destination (the adapter refuses to replace different bytes).
- * Point different destinations to different disks, servers, or mounts.
- * Object storage (S3-compatible), WORM/immutable storage and offline copies
- * need separate adapters that implement the same interface; Phase 1 ships
- * only this local adapter.
+ * .NET artifact (keyed by the artifact GUID) under a configured directory.
+ * `immutable: true` marks a write-once destination (refuses to replace
+ * different bytes; identical bytes are idempotent). Point different
+ * destinations at different disks, servers or mounts. Object storage
+ * (S3-compatible), WORM and offline adapters implement the same interface;
+ * this Phase ships only the local adapter.
  *
  * Stored files:
- *   manifest.json    canonical JSON of the public manifest (hash = manifestHash)
- *   backup.enc.json  canonical JSON of the encrypted backup envelope
+ *   manifest.json    canonical JSON of the PUBLIC manifest (hash = manifestHash)
+ *   backup.enc.json  the .NET encrypted envelope JSON as-is (ciphertext only).
+ *                    The blockchain pipeline NEVER writes plaintext customer
+ *                    data: backups are created and owned by .NET Phase 5
+ *                    (CustomerAssetSnapshotBackupService); this pipeline only
+ *                    stores and verifies the encrypted envelope copy.
  */
+
+const fs = require("fs");
+const path = require("path");
+const { parseDotnetEnvelope, contentHashOf } = require("./backup");
+const { manifestHash, canonicalJson } = require("./manifest");
 
 const MANIFEST_FILE = "manifest.json";
 const BACKUP_FILE = "backup.enc.json";
 
-function snapshotFolder(dir, snapshotId) {
-  if (typeof snapshotId !== "string" || !ethers.isHexString(snapshotId, 32)) {
-    throw new Error("snapshotId must be a 32-byte hex string");
+const GUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+function snapshotFolder(dir, dotnetSnapshotId) {
+  if (typeof dotnetSnapshotId !== "string" || !GUID_REGEX.test(dotnetSnapshotId)) {
+    throw new Error("snapshotId must be the .NET artifact GUID string");
   }
-  return path.join(dir, snapshotId);
+  return path.join(dir, dotnetSnapshotId);
 }
 
 class DirectoryDestination {
@@ -72,16 +77,14 @@ class DirectoryDestination {
 
   get(snapshotId) {
     const folder = snapshotFolder(this.dir, snapshotId);
-    const read = (fileName) => {
-      const target = path.join(folder, fileName);
-      if (!fs.existsSync(target)) {
-        throw new Error(`backup file missing in destination ${this.name}: ${fileName}`);
-      }
-      return fs.readFileSync(target);
-    };
+    const manifestTarget = path.join(folder, MANIFEST_FILE);
+    if (!fs.existsSync(manifestTarget)) {
+      throw new Error(`manifest file missing in destination ${this.name}: ${MANIFEST_FILE}`);
+    }
+    const backupTarget = path.join(folder, BACKUP_FILE);
     return {
-      [MANIFEST_FILE]: read(MANIFEST_FILE),
-      [BACKUP_FILE]: read(BACKUP_FILE)
+      [MANIFEST_FILE]: fs.readFileSync(manifestTarget),
+      [BACKUP_FILE]: fs.existsSync(backupTarget) ? fs.readFileSync(backupTarget) : null
     };
   }
 }
@@ -94,11 +97,11 @@ function destinationLocation(destination) {
 /** Checks that destinations are present, distinct and include an immutable copy. */
 function assertDestinations(destinations, immutableDestination) {
   if (!Array.isArray(destinations) || destinations.length < 2) {
-    throw new Error("at least two independent backup destinations are required");
+    throw new Error("at least two independent storage destinations are required");
   }
   for (const d of destinations) {
     if (!d || typeof d.put !== "function" || typeof d.get !== "function") {
-      throw new Error("each backup destination must provide put() and get()");
+      throw new Error("each storage destination must provide put() and get()");
     }
   }
   if (!immutableDestination || typeof immutableDestination.put !== "function" || typeof immutableDestination.get !== "function") {
@@ -107,23 +110,31 @@ function assertDestinations(destinations, immutableDestination) {
   const locations = [...destinations, immutableDestination].map((d) => d.dir || destinationLocation(d));
   const unique = new Set(locations.map((loc) => String(loc).toLowerCase()));
   if (unique.size !== locations.length) {
-    throw new Error("backup destinations must be distinct; each copy needs its own storage location");
+    throw new Error("storage destinations must be distinct; each copy needs its own storage location");
   }
 }
 
 /**
- * Stores the manifest and encrypted backup in every destination, then reads
- * each copy back and verifies hashes. Throws if any destination fails. A
- * failure never deletes copies that were already written.
+ * Stores the manifest (and the .NET encrypted envelope copy, when present)
+ * in every destination, then reads each copy back and verifies: manifest
+ * bytes, manifest hash, and — when an envelope is stored — its ciphertext
+ * content hash against manifest.contentHash. Throws on any failure; a failure
+ * never deletes copies that were already written.
  */
 function storeSnapshot({ destinations, immutableDestination, snapshotId, manifest, manifestHash: expectedManifestHash, envelopeBytes }) {
   assertDestinations(destinations, immutableDestination);
 
-  const manifestBytes = Buffer.from(require("./manifest").canonicalJson(manifest), "utf8");
-  const files = {
-    [MANIFEST_FILE]: manifestBytes,
-    [BACKUP_FILE]: Buffer.isBuffer(envelopeBytes) ? envelopeBytes : Buffer.from(envelopeBytes, "utf8")
-  };
+  const hasEnvelope = envelopeBytes !== undefined && envelopeBytes !== null;
+  const hasContentHash = manifest.contentHash !== undefined && manifest.contentHash !== null;
+  if (hasEnvelope !== hasContentHash) {
+    throw new Error("envelope presence must match manifest.contentHash presence");
+  }
+
+  const manifestBytes = Buffer.from(canonicalJson(manifest), "utf8");
+  const files = { [MANIFEST_FILE]: manifestBytes };
+  if (hasEnvelope) {
+    files[BACKUP_FILE] = Buffer.isBuffer(envelopeBytes) ? envelopeBytes : Buffer.from(String(envelopeBytes), "utf8");
+  }
 
   const all = [...destinations, immutableDestination];
   const stored = [];
@@ -132,23 +143,24 @@ function storeSnapshot({ destinations, immutableDestination, snapshotId, manifes
     stored.push(destinationLocation(destination));
   }
 
-  // Verify every copy by reading it back. The manifest file and the backup
-  // ciphertext hash must match before the root is allowed to be published.
   const verified = [];
   for (const destination of all) {
     const copy = destination.get(snapshotId);
     const manifestCopy = Buffer.isBuffer(copy[MANIFEST_FILE]) ? copy[MANIFEST_FILE] : Buffer.from(copy[MANIFEST_FILE] || "");
-    const backupCopy = Buffer.isBuffer(copy[BACKUP_FILE]) ? copy[BACKUP_FILE] : Buffer.from(copy[BACKUP_FILE] || "");
     if (Buffer.compare(manifestCopy, manifestBytes) !== 0) {
       throw new Error(`manifest readback mismatch in destination ${destination.name}`);
     }
     const manifestObj = JSON.parse(manifestCopy.toString("utf8"));
-    if (manifestHash(manifestObj).toLowerCase() !== expectedManifestHash.toLowerCase()) {
+    if (manifestHash(manifestObj) !== String(expectedManifestHash).toLowerCase()) {
       throw new Error(`manifest hash mismatch in destination ${destination.name}`);
     }
-    const envelope = validateEnvelope(backupCopy.toString("utf8")).envelope;
-    if (encryptedBackupHash(envelope).toLowerCase() !== manifest.encryptedBackupHash.toLowerCase()) {
-      throw new Error(`backup ciphertext hash mismatch in destination ${destination.name}`);
+    if (hasEnvelope) {
+      const backupCopy = copy[BACKUP_FILE];
+      if (!Buffer.isBuffer(backupCopy)) throw new Error(`backup readback missing in destination ${destination.name}`);
+      const envelope = parseDotnetEnvelope(backupCopy.toString("utf8"));
+      if (contentHashOf(envelope) !== String(manifest.contentHash).toLowerCase()) {
+        throw new Error(`backup ciphertext hash mismatch in destination ${destination.name}`);
+      }
     }
     verified.push(destinationLocation(destination));
   }
@@ -156,12 +168,10 @@ function storeSnapshot({ destinations, immutableDestination, snapshotId, manifes
   return { stored, verified };
 }
 
-/** Reads the manifest and backup bytes from one destination. */
+/** Reads the manifest bytes and (optional) envelope bytes from one destination. */
 function readSnapshotFromDestination(destination, snapshotId) {
   const copy = destination.get(snapshotId);
-  const manifestBytes = Buffer.isBuffer(copy[MANIFEST_FILE]) ? copy[MANIFEST_FILE] : Buffer.from(copy[MANIFEST_FILE] || "");
-  const backupBytes = Buffer.isBuffer(copy[BACKUP_FILE]) ? copy[BACKUP_FILE] : Buffer.from(copy[BACKUP_FILE] || "");
-  return { manifestBytes, backupBytes };
+  return { manifestBytes: copy[MANIFEST_FILE], envelopeBytes: copy[BACKUP_FILE] };
 }
 
 module.exports = {
